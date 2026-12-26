@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
+    hash::{BuildHasher, Hasher, RandomState},
     ops::Range,
     sync::{Arc, LazyLock, RwLock},
 };
@@ -442,6 +443,8 @@ struct Maps {
     by_original: HashMap<String, String>,
     by_ghost: BTreeMap<String, (Kind, String)>,
     counters: HashMap<Kind, usize>,
+    /// Where the numbers of the tokens start.
+    first: usize,
     /// Distinctive table names and secrets seen so far, and the pattern that finds them anywhere.
     names: Vec<(Kind, String)>,
     names_pattern: Option<Arc<Regex>>,
@@ -460,12 +463,20 @@ struct Found {
 }
 
 impl Vault {
+    /// A vault that starts at a random number. A chat of an earlier run still holds the tokens of that
+    /// run, and they must not turn into the values of this one.
+    pub fn fresh() -> Self {
+        let random = RandomState::new().build_hasher().finish() as usize;
+        Self(RwLock::new(Maps { first: 100_000 + random % 800_000, ..Maps::default() }))
+    }
+
     pub fn size(&self) -> usize {
         self.0.read().unwrap().by_ghost.len()
     }
 
     pub fn clear(&self) {
-        *self.0.write().unwrap() = Maps::default();
+        let mut maps = self.0.write().unwrap();
+        *maps = Maps { counters: std::mem::take(&mut maps.counters), first: maps.first, ..Maps::default() };
     }
 
     /// `body` is the whole payload in lower case: a ghost that already occurs in it as real text is not minted.
@@ -478,7 +489,9 @@ impl Vault {
             return Some(ghost.clone());
         }
         loop {
-            let counter = maps.counters.entry(kind).or_default();
+            // There are fewer addresses than numbers.
+            let first = if kind == Kind::Ip { maps.first % 100_000 } else { maps.first };
+            let counter = maps.counters.entry(kind).or_insert(first);
             *counter += 1;
             let ghost = mint(kind, *counter);
             if body.contains(&ghost.to_ascii_lowercase())
@@ -1103,6 +1116,24 @@ mod tests {
         let (masked, _) =
             vault.mask_body(&rules, concat!("x.acme-api.local.json postgres://acme_app:", "pw12@db password=acme_app"));
         assert!(!masked.contains("acme"), "{masked}");
+    }
+
+    #[test]
+    fn a_token_in_an_old_chat_never_gets_another_value() {
+        let rules = Detector::new(&["acme-api".into()]);
+        let old = "10.0.0.1 a@b.vn 0912345678 demo_orders db-1.corp acme-api sk-fake-sample-key-00001";
+        let new = "10.0.0.2 c@d.vn 0987654321 demo_rates db-2.corp acme_app sk-fake-sample-key-00002";
+        let (old, new) = (format!("SELECT * FROM {old}"), format!("SELECT * FROM {new}"));
+        let vault = Vault::fresh();
+        let chat = vault.mask_body(&rules, &old).0;
+        // The app was started again, or the user cleared the vault.
+        vault.clear();
+        for vault in [Vault::fresh(), Vault::fresh(), vault] {
+            let (masked, hits) = vault.mask_body(&rules, &new);
+            assert!(hits.len() >= 5, "{hits:#?}");
+            assert_eq!(vault.unmask_text(&masked, false, false), new);
+            assert_eq!(vault.unmask_text(&chat, false, false), chat);
+        }
     }
 
     #[test]

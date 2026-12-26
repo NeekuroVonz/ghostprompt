@@ -286,6 +286,10 @@ pub fn now_ms() -> u64 {
 
 impl Shared {
     pub fn new(dir: PathBuf) -> Arc<Self> {
+        Self::with_vault(dir, Vault::fresh())
+    }
+
+    pub fn with_vault(dir: PathBuf, vault: Vault) -> Arc<Self> {
         let config: Config = std::fs::read(dir.join("config.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok())
@@ -293,7 +297,7 @@ impl Shared {
             .unwrap_or_default();
         Arc::new(Self {
             dir,
-            vault: Arc::default(),
+            vault: Arc::new(vault),
             rules: RwLock::new(Arc::new(Detector::new(&config.keywords))),
             config: RwLock::new(config),
             shield: AtomicBool::new(false),

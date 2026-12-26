@@ -86,8 +86,11 @@ fn to_bytes(text: &str) -> Vec<u8> {
 /// The texts in binary data, one per line. `##)*+578467578245:<=9;;` is a table of numbers, no text.
 fn visible(bytes: &[u8]) -> String {
     let is_word = |c: &char| c.is_alphanumeric() || " \t".contains(*c);
-    let is_text =
-        |run: &&str| run.len() >= READABLE && run.chars().filter(is_word).count() * 3 >= run.chars().count() * 2;
+    let mostly_words = |t: &str| t.chars().filter(is_word).count() * 3 >= t.chars().count() * 2;
+    // One readable cell makes the whole row of a table a text.
+    let is_text = |run: &&str| {
+        run.len() >= READABLE && run.split('\t').chain([*run]).any(|t| t.len() >= READABLE && mostly_words(t))
+    };
     let runs = bytes.utf8_chunks().flat_map(|c| c.valid().split(|c: char| c.is_control() && c != '\t'));
     runs.filter(is_text).collect::<Vec<_>>().join("\n")
 }
@@ -125,11 +128,9 @@ pub fn edit(bytes: &[u8], boundary: Option<&str>, f: &mut Edit) -> Option<Vec<u8
                     changes += n;
                     (new, n)
                 })?;
-                // A short text in an old encoding can read as a message by chance.
-                match other_kind(piece) {
-                    Kind::Text if changes == 0 => Some(to_bytes(&f(&[], &to_text(piece)).0)),
-                    _ => Some(new),
-                }
+                // A text in an old encoding can read as a message by chance. The one that finds more wins.
+                let text = matches!(other_kind(piece), Kind::Text).then(|| f(&[], &to_text(piece)));
+                Some(text.filter(|(_, n)| *n > changes).map_or(new, |(text, _)| to_bytes(&text)))
             }
             Kind::Gzip(plain) => {
                 let new = edit(&plain, None, f)?;
@@ -215,6 +216,21 @@ mod tests {
         for noise in [&b"\x00\xffshort\x00"[..], b"\x00\xff###)*+578467578245:<=9;;345 \x00"] {
             assert!(edit(noise, None, &mut |_, t| (t.into(), 1)).is_some());
         }
+    }
+
+    #[test]
+    fn a_table_with_noise_beside_the_text_is_checked() {
+        let table = b"\x00\xffmai.tran@harborline.example\t##)*+:<=9;;##)*+:<=9;;##)*+:<=\x00";
+        assert!(edit(table, None, &mut |_, t| (t.into(), usize::from(t.contains("mai.tran")))).is_none());
+    }
+
+    #[test]
+    fn the_reading_that_finds_more_wins() {
+        // An old text that also reads as a message: a text of 9 bytes, then 32 bytes of data.
+        let body = |name: &str| [b"\n\tmai@a.vnX\" caf\xe9 ", name.as_bytes(), b"@b.vn, 10.1.2.3, 10.1.2."].concat();
+        assert!(proto::is_message(&body("mai")));
+        let new = edit(&body("mai"), None, &mut |_, t| (t.replace("mai@b", "xyz@b"), t.matches("mai").count()));
+        assert_eq!(new.unwrap(), body("xyz"));
     }
 
     #[test]

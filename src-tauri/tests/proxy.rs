@@ -4,6 +4,7 @@ use ghostprompt_lib::{
     ca::{self, Ca},
     mock, proxy,
     state::{Config, DEMO_HOST, Shared},
+    vault::Vault,
 };
 use hudsucker::{
     futures::{SinkExt, StreamExt},
@@ -42,7 +43,7 @@ impl Drop for Rig {
 async fn rig(shield: bool) -> Rig {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!("ghostprompt-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
-    let state = Shared::new(dir.clone());
+    let state = Shared::with_vault(dir.clone(), Vault::default());
     let config = Config { domains: vec!["127.0.0.1".into()], ..Config::default() };
     state.save_config(config).unwrap();
     state.shield.store(shield, Relaxed);
