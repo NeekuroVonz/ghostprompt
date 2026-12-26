@@ -227,7 +227,7 @@ async fn pac_file_is_served() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pinned_host_is_tunnelled_after_two_refusals() {
+async fn pinned_host_is_tunnelled_only_when_the_user_says_so() {
     let rig = rig(true).await;
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = echo.local_addr().unwrap();
@@ -237,13 +237,17 @@ async fn pinned_host_is_tunnelled_after_two_refusals() {
         .with_root_certificates(RootCertStore::empty()) // trusts nothing, like a pinned client
         .with_no_client_auth();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(tls));
-    for _ in 0..2 {
-        assert!(!rig.state.is_bypassed("127.0.0.1"));
+    for _ in 0..4 {
         let tcp = connect(rig.proxy, addr).await;
         tls.connect(ServerName::try_from("127.0.0.1").unwrap(), tcp).await.unwrap_err();
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert_eq!(snapshot(&rig)["bypassed"], json!(["127.0.0.1"]));
+    assert_eq!(snapshot(&rig)["blocked"], json!(["127.0.0.1"]));
+    assert_eq!(snapshot(&rig)["bypassed"], json!([]));
+    let reached = tokio::time::timeout(Duration::from_millis(300), echo.accept()).await;
+    assert!(reached.is_err(), "nothing may reach the server before the user agrees");
+
+    rig.state.let_through("127.0.0.1".into());
 
     let mut tcp = connect(rig.proxy, addr).await;
     tcp.write_all(b"\x16\x03\x01raw").await.unwrap();

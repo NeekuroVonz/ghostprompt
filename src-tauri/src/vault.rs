@@ -10,8 +10,19 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     hash::{BuildHasher, Hasher, RandomState},
     ops::Range,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, LazyLock, LockResult, PoisonError, RwLock},
 };
+
+/// An error inside the app stops one request. A lock that the request held must not stop the next ones.
+pub(crate) trait Held<T> {
+    fn held(self) -> T;
+}
+
+impl<T> Held<T> for LockResult<T> {
+    fn held(self) -> T {
+        self.unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -471,17 +482,17 @@ impl Vault {
     }
 
     pub fn size(&self) -> usize {
-        self.0.read().unwrap().by_ghost.len()
+        self.0.read().held().by_ghost.len()
     }
 
     pub fn clear(&self) {
-        let mut maps = self.0.write().unwrap();
+        let mut maps = self.0.write().held();
         *maps = Maps { counters: std::mem::take(&mut maps.counters), first: maps.first, ..Maps::default() };
     }
 
     /// `body` is the whole payload in lower case: a ghost that already occurs in it as real text is not minted.
     fn ghost_for(&self, kind: Kind, original: &str, body: &str) -> Option<String> {
-        let mut maps = self.0.write().unwrap();
+        let mut maps = self.0.write().held();
         if maps.by_ghost.contains_key(&canonical(original)) {
             return None; // a token we issued, coming back in the conversation history
         }
@@ -537,7 +548,7 @@ impl Vault {
             return found;
         }
 
-        let mut maps = self.0.write().unwrap();
+        let mut maps = self.0.write().held();
         let known = maps.names.len();
         for (kind, name) in names {
             let same = |(k, n): &(Kind, String)| {
@@ -574,7 +585,7 @@ impl Vault {
                 spans.push((range, kind));
             }
         };
-        let pattern = self.0.read().unwrap().names_pattern.clone();
+        let pattern = self.0.read().held().names_pattern.clone();
         for caps in pattern.iter().flat_map(|p| p.captures_iter(text)) {
             let m = caps.get(0).unwrap();
             if !protocol.contains(&m.as_str().to_lowercase()) {
@@ -635,7 +646,7 @@ impl Vault {
     /// Restores real values. `redact_secrets` leaves key tokens in place; `in_json` escapes the
     /// restored value because the surrounding text is raw JSON.
     pub fn unmask_text(&self, text: &str, redact_secrets: bool, in_json: bool) -> String {
-        let maps = self.0.read().unwrap();
+        let maps = self.0.read().held();
         if maps.by_ghost.is_empty() {
             return text.into();
         }
@@ -677,7 +688,7 @@ impl Vault {
 
     /// What kinds of real values the ghost tokens in `text` stand for.
     pub fn kinds_in(&self, text: &str) -> Vec<Kind> {
-        let maps = self.0.read().unwrap();
+        let maps = self.0.read().held();
         let mut kinds = vec![];
         for (kind, _) in GHOST.find_iter(text).filter_map(|m| maps.by_ghost.get(&canonical(m.as_str()))) {
             if !kinds.contains(kind) {
@@ -689,14 +700,14 @@ impl Vault {
 
     /// Whether `text` spells out a known secret, for an AI that learned it some other way.
     pub fn holds_secret(&self, text: &str) -> bool {
-        let maps = self.0.read().unwrap();
+        let maps = self.0.read().held();
         maps.by_ghost.values().any(|(k, s)| *k == Kind::Secret && is_unmistakable(s) && text.contains(s.as_str()))
     }
 
     /// Byte length of the longest suffix of `text` that may still grow into a known ghost token.
     /// A complete token counts too: the next chunk may turn `192.0.2.1` into `192.0.2.12`.
     pub fn pending_suffix(&self, text: &str) -> usize {
-        let maps = self.0.read().unwrap();
+        let maps = self.0.read().held();
         let longest = maps.by_ghost.keys().map(String::len).max().unwrap_or(0);
         text.char_indices()
             .map(|(i, _)| &text[i..])
@@ -756,6 +767,21 @@ mod tests {
     fn setup() -> (Vault, Detector) {
         let keywords = ["demo_shipping_orders", "demo_vip_customers", "db-prod.demo-internal.example"];
         (Vault::default(), Detector::new(&keywords.map(String::from)))
+    }
+
+    #[test]
+    fn a_request_that_crashed_does_not_stop_the_next_one() {
+        let vault = Vault::default();
+        std::thread::scope(|s| {
+            let crash = s.spawn(|| {
+                let _held = vault.0.write().unwrap();
+                panic!("a made-up error");
+            });
+            crash.join().unwrap_err();
+        });
+        assert!(vault.0.is_poisoned());
+        let (sent, _) = vault.mask_body(&Detector::new(&[]), r#"{"content":"mail mai.tran@harborline.example"}"#);
+        assert!(!sent.contains("mai.tran"), "{sent}");
     }
 
     #[test]

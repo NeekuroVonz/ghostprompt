@@ -54,7 +54,10 @@ export type Snapshot = {
   vaultSize: number;
   records: Summary[];
   alerts: Alert[];
+  /** Hosts whose certificate was refused; nothing is sent until the user lets them through. */
+  blocked: string[];
   bypassed: string[];
+  crashes: number;
 };
 
 /** A desktop app whose helpers ignore the system proxy, so it has to be opened from here. */

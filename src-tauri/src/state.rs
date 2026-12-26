@@ -6,7 +6,7 @@ use crate::{
     guard::Finding,
     proto::{self, Service},
     stream::push_capped,
-    vault::{Detector, Hit, Kind, Vault},
+    vault::{Detector, Held, Hit, Kind, Vault},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -253,10 +253,15 @@ pub struct Snapshot {
     vault_size: usize,
     records: Vec<RecordSummary>,
     alerts: Vec<Alert>,
+    /// Hosts that refused the certificate and wait for the user's decision.
+    blocked: Vec<String>,
+    /// Hosts that the user lets through without masking.
     bypassed: Vec<String>,
+    crashes: u64,
 }
 
-type Listener = Box<dyn Fn(Option<&Alert>) + Send + Sync>;
+/// Called on every change, with the title and text of a notification if there is one.
+type Listener = Box<dyn Fn(Option<(&str, &str)>) + Send + Sync>;
 
 pub struct Shared {
     dir: PathBuf,
@@ -274,11 +279,13 @@ pub struct Shared {
     issued: Mutex<HashSet<(String, String)>>,
     /// Handshakes in a row that a client gave up on, per host.
     refusals: Mutex<HashMap<String, u32>>,
+    let_through: Mutex<HashSet<String>>,
+    crashes: AtomicU64,
     listener: OnceLock<Listener>,
 }
 
 /// One refusal can be a cancelled page load; two in a row are a pattern.
-const REFUSALS_TO_BYPASS: u32 = 2;
+const REFUSALS_TO_ASK: u32 = 2;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -308,26 +315,37 @@ impl Shared {
             log: Mutex::default(),
             issued: Mutex::default(),
             refusals: Mutex::default(),
+            let_through: Mutex::default(),
+            crashes: AtomicU64::new(0),
             listener: OnceLock::new(),
         })
     }
 
-    pub fn on_change(&self, f: impl Fn(Option<&Alert>) + Send + Sync + 'static) {
+    pub fn on_change(&self, f: impl Fn(Option<(&str, &str)>) + Send + Sync + 'static) {
         let _ = self.listener.set(Box::new(f));
     }
 
     pub fn changed(&self) {
+        self.tell(None);
+    }
+
+    fn tell(&self, note: Option<(&str, &str)>) {
         if let Some(f) = self.listener.get() {
-            f(None);
+            f(note);
         }
     }
 
+    /// Changes the screen and shows a notification, because the window is usually closed.
+    pub fn notify(&self, title: &str, text: &str) {
+        self.tell(Some((title, text)));
+    }
+
     pub fn config(&self) -> Config {
-        self.config.read().unwrap().clone()
+        self.config.read().held().clone()
     }
 
     pub fn rules(&self) -> Arc<Detector> {
-        self.rules.read().unwrap().clone()
+        self.rules.read().held().clone()
     }
 
     pub fn save_config(&self, config: Config) -> Result<(), String> {
@@ -335,21 +353,21 @@ impl Shared {
         std::fs::create_dir_all(&self.dir)
             .and_then(|_| std::fs::write(self.dir.join("config.json"), serde_json::to_vec_pretty(&config)?))
             .map_err(|e| format!("Could not save the settings: {e}"))?;
-        *self.rules.write().unwrap() = Arc::new(Detector::new(&config.keywords));
-        *self.config.write().unwrap() = config;
+        *self.rules.write().held() = Arc::new(Detector::new(&config.keywords));
+        *self.config.write().held() = config;
         self.changed();
         Ok(())
     }
 
     pub fn is_ai_host(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
-        host == DEMO_HOST || self.config.read().unwrap().domains.iter().any(|d| glob(d, &host))
+        host == DEMO_HOST || self.config.read().held().domains.iter().any(|d| glob(d, &host))
     }
 
     pub fn pac(&self) -> String {
         let (mut tests, port) = (String::new(), port());
         if self.shield.load(Relaxed) {
-            for d in &self.config.read().unwrap().domains {
+            for d in &self.config.read().held().domains {
                 tests += &format!("  if (shExpMatch(host, \"{d}\")) return \"PROXY 127.0.0.1:{port}\";\n");
             }
         }
@@ -436,13 +454,13 @@ impl Shared {
     }
 
     fn is_issued(&self, host: &str, text: &str) -> bool {
-        self.issued.lock().unwrap().contains(&(host.to_owned(), text.to_owned()))
+        self.issued.lock().held().contains(&(host.to_owned(), text.to_owned()))
     }
 
     /// Remembers the tokens in a reply of `host`. In RAM only, like the vault.
     pub fn note_issued(&self, host: &str, reply: &str) {
         let tokens = Vault::exposed(&self.rules(), reply).into_iter().filter(|h| h.kind == Kind::Secret);
-        let mut issued = self.issued.lock().unwrap();
+        let mut issued = self.issued.lock().held();
         if issued.len() < 1000 {
             issued.extend(tokens.map(|h| (host.to_owned(), h.original)));
         }
@@ -545,7 +563,7 @@ impl Shared {
         let id = record.id;
         self.stats.requests.fetch_add(1, Relaxed);
         {
-            let mut log = self.log.lock().unwrap();
+            let mut log = self.log.lock().held();
             log.records.push_front(record);
             log.records.truncate(MAX_RECORDS);
         }
@@ -555,7 +573,7 @@ impl Shared {
 
     pub fn update(&self, id: Option<u64>, f: impl FnOnce(&mut Record)) {
         {
-            let mut log = self.log.lock().unwrap();
+            let mut log = self.log.lock().held();
             if let Some(r) = log.records.iter_mut().find(|r| Some(r.id) == id) {
                 f(r);
             }
@@ -564,7 +582,7 @@ impl Shared {
     }
 
     pub fn record(&self, id: u64) -> Option<Record> {
-        self.log.lock().unwrap().records.iter().find(|r| r.id == id).cloned()
+        self.log.lock().held().records.iter().find(|r| r.id == id).cloned()
     }
 
     pub fn raise(&self, record: Option<u64>, host: &str, finding: &Finding) {
@@ -582,7 +600,7 @@ impl Shared {
             network: finding.network,
         };
         {
-            let mut log = self.log.lock().unwrap();
+            let mut log = self.log.lock().held();
             if !finding.network
                 && let Some(r) = log.records.iter_mut().find(|r| Some(r.id) == record)
             {
@@ -591,58 +609,88 @@ impl Shared {
             log.alerts.push_front(alert.clone());
             log.alerts.truncate(MAX_ALERTS);
         }
-        if let Some(f) = self.listener.get() {
-            f(Some(&alert));
+        match &alert {
+            a if a.network => self.notify("Your agent is calling out", &a.detail),
+            a => {
+                let what = if a.blocked { "blocked" } else { "detected" };
+                let text = format!("{} in a reply from {}. {}", a.rule, a.host, a.detail);
+                self.notify(&format!("Dangerous command {what}"), &text);
+            }
         }
     }
 
     /// Forgets every captured value: the token map and the traffic log that quotes it.
     pub fn clear_vault(&self) {
         self.vault.clear();
-        self.issued.lock().unwrap().clear();
-        *self.log.lock().unwrap() = Log::default();
+        self.issued.lock().held().clear();
+        *self.log.lock().held() = Log::default();
         self.changed();
     }
 
     // --- certificate pinning -----------------------------------------------------------------
 
+    /// Only the user decides this. Until then the host stays blocked: the app that refused the
+    /// certificate gets no connection, so nothing leaves.
+    pub fn let_through(&self, host: String) {
+        self.refusals.lock().held().remove(&host);
+        self.let_through.lock().held().insert(host);
+        self.changed();
+    }
+
     pub fn is_bypassed(&self, host: &str) -> bool {
-        self.refusals.lock().unwrap().get(host).is_some_and(|n| *n >= REFUSALS_TO_BYPASS)
+        self.let_through.lock().held().contains(host)
     }
 
     pub fn tls_accepted(&self, host: &str) {
-        self.refusals.lock().unwrap().remove(host);
+        self.refusals.lock().held().remove(host);
     }
 
     pub fn tls_refused(&self, host: &str) {
-        *self.refusals.lock().unwrap().entry(host.into()).or_default() += 1;
-        self.changed();
+        let refusals = {
+            let mut all = self.refusals.lock().held();
+            let count = all.entry(host.into()).or_default();
+            *count += 1;
+            *count
+        };
+        // Without a trusted CA every host refuses, and the answer is to install it.
+        if refusals == REFUSALS_TO_ASK && self.ca_trusted.load(Relaxed) && !self.is_bypassed(host) {
+            let text = "An app refused the local certificate, so nothing was sent. Open GhostPrompt to decide.";
+            self.notify(&format!("{host} is blocked"), text);
+        } else {
+            self.changed();
+        }
     }
 
     /// Inspect again: one host, or all of them after the CA becomes trusted.
     pub fn clear_bypass(&self, host: Option<&str>) {
-        self.refusals.lock().unwrap().retain(|h, _| host.is_some_and(|host| host != h));
+        self.refusals.lock().held().retain(|h, _| host.is_some_and(|host| host != h));
+        self.let_through.lock().held().retain(|h| host.is_some_and(|host| host != h));
         self.changed();
     }
 
+    /// An error inside the app stopped one task. The shield stays on, so nothing leaves unmasked.
+    pub fn crashed(&self) {
+        // Once: if showing the notification is what fails, this must not go on forever.
+        if self.crashes.fetch_add(1, Relaxed) == 0 {
+            self.notify("GhostPrompt had an internal error", "One connection was stopped. The shield is still on.");
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        let log = self.log.lock().unwrap();
+        let log = self.log.lock().held();
         let get = |n: &AtomicU64| n.load(Relaxed);
-        let mut bypassed: Vec<_> = self
-            .refusals
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, n)| **n >= REFUSALS_TO_BYPASS)
-            .map(|(h, _)| h.clone())
-            .collect();
+        let mut bypassed: Vec<_> = self.let_through.lock().held().iter().cloned().collect();
+        let refusals = self.refusals.lock().held();
+        let asks = refusals.iter().filter(|(h, n)| **n >= REFUSALS_TO_ASK && !bypassed.contains(h));
+        let mut blocked: Vec<_> = asks.map(|(h, _)| h.clone()).collect();
         bypassed.sort();
+        blocked.sort();
         Snapshot {
             shield: self.shield.load(Relaxed),
             os: std::env::consts::OS,
             ca_trusted: self.ca_trusted.load(Relaxed),
             port: port(),
-            proxy_error: self.proxy_error.lock().unwrap().clone(),
+            proxy_error: self.proxy_error.lock().held().clone(),
             config: self.config(),
             secrets_shielded: get(&self.stats.secrets),
             requests_inspected: get(&self.stats.requests),
@@ -667,7 +715,9 @@ impl Shared {
                 })
                 .collect(),
             alerts: log.alerts.iter().cloned().collect(),
+            blocked,
             bypassed,
+            crashes: get(&self.crashes),
         }
     }
 }
@@ -846,15 +896,39 @@ mod tests {
     }
 
     #[test]
-    fn a_host_is_bypassed_after_repeated_refusals_only() {
+    fn a_host_that_refuses_twice_is_blocked_until_the_user_lets_it_through() {
         let state = Shared::new(std::env::temp_dir().join("ghostprompt-none"));
+        let notes = Arc::new(Mutex::new(vec![]));
+        let seen = notes.clone();
+        state.on_change(move |note| seen.lock().unwrap().extend(note.map(|(title, _)| title.to_owned())));
+        let lists = || {
+            let s = state.snapshot();
+            (s.blocked, s.bypassed)
+        };
+        let host = || vec!["pinned.vn".to_owned()];
         state.tls_refused("pinned.vn");
         state.tls_accepted("pinned.vn");
         state.tls_refused("pinned.vn");
-        assert!(!state.is_bypassed("pinned.vn"));
+        assert_eq!(lists(), (vec![], vec![]), "one cancelled connection is no pattern");
         state.tls_refused("pinned.vn");
-        assert!(state.is_bypassed("pinned.vn"));
+        assert_eq!(lists(), (host(), vec![]));
+        assert!(notes.lock().unwrap().is_empty(), "without a trusted CA the question makes no sense");
+
+        state.clear_bypass(None);
+        state.ca_trusted.store(true, Relaxed);
+        for _ in 0..5 {
+            state.tls_refused("pinned.vn");
+        }
+        assert_eq!(*notes.lock().unwrap(), ["pinned.vn is blocked"], "asked once, not at every try");
+        assert!(!state.is_bypassed("pinned.vn"));
+
+        state.let_through("pinned.vn".into());
+        state.tls_accepted("pinned.vn"); // a connection from before the answer
+        state.tls_refused("pinned.vn");
+        state.tls_refused("pinned.vn");
+        assert_eq!(lists(), (vec![], host()));
         state.clear_bypass(Some("pinned.vn"));
+        assert_eq!(lists(), (vec![], vec![]));
         assert!(!state.is_bypassed("pinned.vn"));
     }
 }

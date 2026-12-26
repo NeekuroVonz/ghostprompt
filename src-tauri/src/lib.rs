@@ -29,6 +29,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_notification::NotificationExt;
+use vault::Held;
 
 type Core<'a> = State<'a, Arc<Shared>>;
 
@@ -47,7 +48,7 @@ pub fn cleanup() {
 }
 
 fn set_shield_state(state: &Shared, on: bool) -> Result<(), String> {
-    if on && let Some(error) = state.proxy_error.lock().unwrap().clone() {
+    if on && let Some(error) = state.proxy_error.lock().held().clone() {
         return Err(error);
     }
     // The PAC file must already list the hosts when Windows fetches it.
@@ -105,6 +106,11 @@ fn clear_vault(state: Core) {
 #[tauri::command]
 fn inspect_again(state: Core, host: String) {
     state.clear_bypass(Some(&host));
+}
+
+#[tauri::command]
+fn let_through(state: Core, host: String) {
+    state.let_through(host);
 }
 
 #[tauri::command]
@@ -180,13 +186,32 @@ fn start_proxy(state: &Arc<Shared>) -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         };
         if let Err(error) = result {
-            // Without a proxy the PAC file would send AI traffic to a dead port.
-            let _ = set_shield_state(&state, false);
-            *state.proxy_error.lock().unwrap() = Some(format!("The proxy stopped: {error}"));
-            state.changed();
+            // The shield stays as it is: AI apps get no connection until the user turns it off.
+            *state.proxy_error.lock().held() = Some(format!("The proxy stopped: {error}."));
+            state.notify("The proxy stopped", "AI apps are blocked. Open GhostPrompt to decide.");
         }
     });
     Ok(())
+}
+
+/// An error in one task stops that task only, and the shield stays on. When the whole app goes down,
+/// `restore` puts the proxy setting back, or AI hosts would stay unreachable. Call this on the main thread.
+pub fn watch_crashes(state: &Arc<Shared>, restore: impl Fn() + Send + Sync + 'static) {
+    let (state, main) = (state.clone(), std::thread::current().id());
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Rust ends the process after an error in a function that cannot unwind, on any thread.
+        let fatal = info.payload_as_str().is_some_and(|m| m.contains("cannot unwind"));
+        if fatal || std::thread::current().id() == main {
+            // Only the switch and the setting: any other lock may be held by this thread.
+            state.shield.store(false, Relaxed);
+            restore();
+        } else {
+            let state = state.clone();
+            let _ = std::thread::Builder::new().spawn(move || state.crashed());
+        }
+        default_hook(info);
+    }));
 }
 
 pub fn run() {
@@ -197,14 +222,9 @@ pub fn run() {
     }
     let state = Shared::new(data_dir());
 
-    let on_panic = state.clone();
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Only the switch and the registry: any other lock may be held by the panicking thread.
-        on_panic.shield.store(false, Relaxed);
+    watch_crashes(&state, || {
         let _ = system::set_pac(false);
-        default_hook(info);
-    }));
+    });
 
     let shared = state.clone();
     tauri::Builder::default()
@@ -220,6 +240,7 @@ pub fn run() {
             save_config,
             clear_vault,
             inspect_again,
+            let_through,
             ai_apps,
             open_app,
             run_demo
@@ -230,30 +251,20 @@ pub fn run() {
 
             let tray_shield = build_tray(app.handle(), &shared)?;
             let (handle, watched, ticked) = (app.handle().clone(), shared.clone(), AtomicBool::new(false));
-            shared.on_change(move |alert| {
+            shared.on_change(move |note| {
                 // This runs for every streamed chunk; the menu only needs real changes.
                 let on = watched.shield.load(Relaxed);
                 if ticked.swap(on, Relaxed) != on {
                     let _ = tray_shield.set_checked(on);
                 }
                 let _ = handle.emit("changed", ());
-                if let Some(alert) = alert {
-                    let title = match alert {
-                        a if a.network => "Your agent is calling out",
-                        a if a.blocked => "Dangerous command blocked",
-                        _ => "Dangerous command detected",
-                    };
-                    let body = if alert.network {
-                        alert.detail.clone()
-                    } else {
-                        format!("{} in a reply from {}. {}", alert.rule, alert.host, alert.detail)
-                    };
+                if let Some((title, body)) = note {
                     let _ = handle.notification().builder().title(title).body(body).show();
                 }
             });
 
             if let Err(error) = start_proxy(&shared) {
-                *shared.proxy_error.lock().unwrap() = Some(error);
+                *shared.proxy_error.lock().held() = Some(error);
             } else if shared.ca_trusted.load(Relaxed) {
                 // Without a trusted CA, routing traffic here would only cause certificate errors.
                 let _ = set_shield_state(&shared, true);

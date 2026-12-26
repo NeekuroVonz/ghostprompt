@@ -42,6 +42,8 @@ export default function App() {
   const [picked, setPicked] = useState<number | null>(null);
   const [tab, setTab] = useState<"wiretap" | "calls" | "rules">("wiretap");
   const [dismissed, setDismissed] = useState(0);
+  const [seenCrashes, setSeenCrashes] = useState(0);
+  const [kept, setKept] = useState<string[]>([]);
   const [busy, setBusy] = useState<"demo" | "ca" | null>(null);
   const { snapshot: s, record, error, setError, run } = useBackend(picked);
   const apps = useApps(!!s?.shield);
@@ -64,7 +66,7 @@ export default function App() {
     <div className="flex min-h-full flex-col gap-3 p-4 lg:h-full lg:min-h-0 lg:px-6">
       <header className="flex flex-wrap items-center gap-x-6 gap-y-3">
         <div className="flex items-center gap-4">
-          <Switch on={s.shield} label="Shield" onChange={(on) => run("set_shield", { on })} disabled={!!s.proxyError} />
+          <Switch on={s.shield} label="Shield" onChange={(on) => run("set_shield", { on })} disabled={!!s.proxyError && !s.shield} />
           <div>
             <h1 className="text-2xl font-semibold leading-tight tracking-tight">GhostPrompt</h1>
             <p className={`text-[15px] font-medium leading-tight ${s.shield ? "text-restored" : "text-danger"}`}>
@@ -90,7 +92,17 @@ export default function App() {
         </div>
       </header>
 
-      {s.proxyError && <Notice tone="danger">{s.proxyError}</Notice>}
+      {s.proxyError && (
+        <Notice tone="danger">
+          {s.proxyError}
+          {s.shield && " AI apps stay blocked. Restart GhostPrompt, or turn the shield off to connect without masking."}
+        </Notice>
+      )}
+      {s.crashes > seenCrashes && (
+        <Notice tone="danger" actions={<Button onClick={() => setSeenCrashes(s.crashes)}>Dismiss</Button>}>
+          An internal error stopped a connection. The shield is still on. If an AI app keeps failing, restart GhostPrompt.
+        </Notice>
+      )}
       {error && (
         <Notice tone="danger" actions={<Button onClick={() => setError(null)}>Dismiss</Button>}>
           {error}
@@ -100,7 +112,7 @@ export default function App() {
         <Notice tone="warn">Development mode: system proxy and CA changes work on Windows and macOS only.</Notice>
       )}
       {s.shield && !s.caTrusted && (
-        <Notice tone="warn">AI tools will reject the connection until you install the CA.</Notice>
+        <Notice tone="warn">AI apps cannot connect until you install the CA or turn the shield off.</Notice>
       )}
       {s.shield &&
         apps
@@ -111,10 +123,34 @@ export default function App() {
               system proxy, so its prompts leave unmasked.
             </Notice>
           ))}
+      {s.caTrusted &&
+        s.blocked
+          .filter((host) => tab === "rules" || !kept.includes(host))
+          .map((host) => (
+            <Notice
+              key={host}
+              tone="warn"
+              actions={
+                <div className="flex flex-wrap gap-2">
+                  {!kept.includes(host) && <Button onClick={() => setKept([...kept, host])}>Keep blocked</Button>}
+                  <Button
+                    onClick={() => {
+                      setKept(kept.filter((h) => h !== host));
+                      run("let_through", { host });
+                    }}
+                  >
+                    Let through unmasked
+                  </Button>
+                </div>
+              }
+            >
+              <strong className="font-semibold">{host}</strong> is blocked. An app refused the local certificate, so
+              nothing was sent. If you let it through, everything that any app sends there leaves unmasked.
+            </Notice>
+          ))}
       {s.bypassed.map((host) => (
-        <Notice key={host} tone="warn" actions={<Button onClick={() => run("inspect_again", { host })}>Inspect again</Button>}>
-          <strong className="font-semibold">{host}</strong> refused the local certificate, so its traffic now passes
-          through without masking.
+        <Notice key={host} tone="warn" actions={<Button onClick={() => run("inspect_again", { host })}>Mask again</Button>}>
+          <strong className="font-semibold">{host}</strong> passes through without masking, because you allowed it.
         </Notice>
       ))}
 

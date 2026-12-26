@@ -7,6 +7,7 @@ use crate::{
     proto::{self, Frame, Frames, ProtoReply, Service},
     state::{DEMO_HOST, Phase, Shared, snippet},
     stream::{Rewriter, SseRewriter},
+    vault::Held,
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hudsucker::{
@@ -692,7 +693,7 @@ impl WebSocketHandler for Handler {
                     if !proto::is_text(&bytes) {
                         binary = Some(id);
                     }
-                    let before = self.ws_records.lock().unwrap().insert(client, id);
+                    let before = self.ws_records.lock().held().insert(client, id);
                     self.answered(before.filter(|b| *b != id));
                     match sent {
                         Some(sent) => vec![Message::binary(sent)],
@@ -704,12 +705,12 @@ impl WebSocketHandler for Handler {
                 }
                 Ok(Message::Text(text)) if watched && outgoing => {
                     let (sent, id) = self.state.outbound("WS", &host, &path, &text);
-                    let before = self.ws_records.lock().unwrap().insert(client, id);
+                    let before = self.ws_records.lock().held().insert(client, id);
                     self.answered(before);
                     vec![Message::text(sent)]
                 }
                 Ok(Message::Text(text)) if watched => {
-                    let record = self.ws_records.lock().unwrap().get(&client).copied();
+                    let record = self.ws_records.lock().held().get(&client).copied();
                     if record != session.record {
                         // A new question on the same socket starts a new transcript.
                         (rewriter.raw, rewriter.clean) = Default::default();
@@ -748,7 +749,7 @@ impl WebSocketHandler for Handler {
             }
         }
         if !outgoing {
-            let last = self.ws_records.lock().unwrap().remove(&client);
+            let last = self.ws_records.lock().held().remove(&client);
             self.answered(last);
         }
     }
