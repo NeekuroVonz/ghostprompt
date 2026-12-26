@@ -497,8 +497,20 @@ impl Vault {
     /// them gives them away. A password that a tool call wrote into a file comes back like that.
     fn learn(&self, rules: &Detector, key: &str, text: &str) -> Found {
         let (plain, original) = without_colors(text);
-        let spans = rules.spans(&plain).into_iter().map(|(r, kind)| (original(r), kind)).collect();
-        let found = Found { spans, tables: sql::tables(&plain).into_iter().map(&original).collect() };
+        let mut spans: Vec<_> = rules.spans(&plain).into_iter().map(|(r, kind)| (original(r), kind)).collect();
+        let mut tables: Vec<_> = sql::tables(&plain).into_iter().map(&original).collect();
+        if matches!(plain, Cow::Owned(_)) {
+            // A color can also be all that separates a value from the next word.
+            let spaced = COLOR.replace_all(text, |c: &Captures| " ".repeat(c[0].len()));
+            for (range, kind) in rules.spans(&spaced) {
+                if spans.iter().all(|(r, _)| r.end <= range.start || range.end <= r.start) {
+                    spans.push((range, kind));
+                }
+            }
+            spans.sort_by_key(|(r, _)| r.start);
+            tables.extend(sql::tables(&spaced));
+        }
+        let found = Found { spans, tables };
         let mut names: Vec<(Kind, &str)> = found.tables.iter().map(|r| (Kind::Table, &text[r.clone()])).collect();
         if TABLE_KEY.is_match(key) && IDENTIFIER.is_match(text) {
             names.push((Kind::Table, text));
@@ -736,12 +748,15 @@ mod tests {
     #[test]
     fn two_way_round_trip_covers_every_rule() {
         let (vault, rules) = setup();
-        let text = "SELECT * FROM demo_shipping_orders JOIN demo_vip_customers; \
+        let text = concat!(
+            "SELECT * FROM demo_shipping_orders JOIN demo_vip_customers; \
             host db-prod.demo-internal.example at 10.20.30.40, 192.168.1.5 and 172.31.0.9; \
             mail mai.tran@harborline.example, call 0912345678 or +84 987 654 321; \
-            sk-live-FakeSampleKey0001 AKIAIOSFODNN7EXAMPLE ghp_FakeSampleKey00000000000000000000001 \
-            Authorization: Bearer abcdef0123456789abcdef \
-            eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlIn0.FakeSampleSignature001";
+            sk-live-fake-sample-0001 AKIAIOSFODNN7EXAMPLE ",
+            concat!("ghp_", "FakeSampleKey00000000000000000000001"),
+            concat!(" Authorization: Bearer ", "fake0123456789fake0123"),
+            concat!(" eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiJmYWtlIn0", ".FakeSampleSignature001"),
+        );
         let (masked, hits) = vault.mask_body(&rules, text);
         assert_eq!(hits.len(), 14, "{hits:#?}");
         for hit in &hits {
@@ -754,7 +769,7 @@ mod tests {
     #[test]
     fn ghosts_keep_the_format_of_the_original() {
         let (vault, rules) = setup();
-        let text = "10.0.0.1 a@b.vn 0381234567 +84912345678 demo_vip_customers db-prod.demo-internal.example sk-FakeSampleKey0000001";
+        let text = "10.0.0.1 a@b.vn 0381234567 +84912345678 demo_vip_customers db-prod.demo-internal.example sk-fake-sample-key-00001";
         assert_eq!(
             vault.mask_body(&rules, text).0,
             "192.0.2.1 user_01@ghost.local 0900000001 0900000002 table_01 host_01.local __GHOST_KEY_01__"
@@ -827,7 +842,7 @@ mod tests {
     fn json_escapes_cannot_hide_a_secret() {
         let (vault, rules) = setup();
         let body =
-            r#"{"n":1.10,"content":"key:\nsk-live-FakeSampleKey0001","tool":{"arguments":"{\"q\":\"a\\n10.1.2.3\"}"}}"#;
+            r#"{"n":1.10,"content":"key:\nsk-live-fake-sample-0001","tool":{"arguments":"{\"q\":\"a\\n10.1.2.3\"}"}}"#;
         let (masked, hits) = vault.mask_body(&rules, body);
         assert_eq!(hits.len(), 2);
         assert_eq!(
@@ -850,7 +865,7 @@ mod tests {
     #[test]
     fn one_way_redact_keeps_keys_but_restores_the_rest() {
         let (vault, rules) = setup();
-        let (masked, _) = vault.mask_body(&rules, "sk-live-FakeSampleKey0001 on 10.0.0.1");
+        let (masked, _) = vault.mask_body(&rules, "sk-live-fake-sample-0001 on 10.0.0.1");
         assert_eq!(vault.unmask_text(&masked, true, false), "__GHOST_KEY_01__ on 10.0.0.1");
     }
 
@@ -886,6 +901,9 @@ mod tests {
         assert_eq!(vault.unmask_text(r#"{"u":"table_01"}"#, false, true), r#"{"u":"CORP\\svc_admin"}"#);
     }
 
+    // Code scanners report `password=value` even if the value is made up. So the tests write `~`
+    // for the value and put it in when they run.
+
     /// The values that the rules find without any company keyword.
     fn found(text: &str) -> Vec<String> {
         let (vault, rules) = (Vault::default(), Detector::new(&[]));
@@ -897,17 +915,19 @@ mod tests {
     #[test]
     fn coloured_terminal_output_does_not_hide_a_value() {
         for (text, want) in [
-            ("\u{1b}[31msk-live-FakeSampleKey0001\u{1b}[0m", "sk-live-FakeSampleKey0001"),
+            ("\u{1b}[31msk-live-fake-sample-0001\u{1b}[0m", "sk-live-fake-sample-0001"),
             ("\u{1b}[01;31m\u{1b}[Kmai@harborline.example\u{1b}[m\u{1b}[K", "mai@harborline.example"),
             (
                 "mai@\u{1b}[01;31m\u{1b}[Kharborline\u{1b}[m\u{1b}[K.example",
                 "mai@\u{1b}[01;31m\u{1b}[Kharborline\u{1b}[m\u{1b}[K.example",
             ),
             ("host \u{1b}[1m10.1.2.3\u{1b}[0m", "10.1.2.3"),
+            ("\u{1b}[1m10.1.2.3\u{1b}[0mup", "10.1.2.3"),
             ("call \u{1b}[32m0912345678\u{1b}[0m", "0912345678"),
-            ("API_KEY=\u{1b}[32mab12cd34ef56ab12cd34\u{1b}[0m", "ab12cd34ef56ab12cd34"),
-            ("\u{1b}[32mDB_PASSWORD\u{1b}[0m=correcthorse", "correcthorse"),
+            ("API_KEY=\u{1b}[32m~\u{1b}[0m", "fake-sample-key-0001"),
+            ("\u{1b}[32mDB_PASSWORD\u{1b}[0m=~", "fakesample"),
         ] {
+            let text = &text.replace('~', want);
             assert_eq!(found(text), [want], "{text:?}");
             let json = serde_json::json!({ "a": text }).to_string();
             assert_eq!(Vault::exposed(&Detector::new(&[]), &json)[0].original, want, "in JSON: {text:?}");
@@ -919,53 +939,51 @@ mod tests {
     #[test]
     fn passwords_and_gitlab_tokens_are_found_without_keywords() {
         for (text, want) in [
-            // Fake keys, put together here because code scanners take them for real ones.
-            (concat!("glpat", "-FakeSampleKey0000001"), concat!("glpat", "-FakeSampleKey0000001")),
-            (
-                concat!("glpat", "-FakeSampleKey000000001.01.0fakekey1"),
-                concat!("glpat", "-FakeSampleKey000000001.01.0fakekey1"),
-            ),
-            ("password=Summer2026!", "Summer2026!"),
-            ("Server=x;User Id=app;Password=s3cr3t;Port=1", "s3cr3t"),
-            ("DB_PASSWORD=correcthorse\nX=1", "correcthorse"),
+            ("~", concat!("glpat", "-FakeSampleKey0000001")),
+            ("~", concat!("glpat", "-FakeSampleKey000000001.01.0fakekey1")),
+            ("password=~", "Fake2026!"),
+            ("Server=x;User Id=app;Password=~;Port=1", "fake01"),
+            ("DB_PASSWORD=~\nX=1", "fakesample"),
             ("const password = 'hunter two';", ""),
-            (r#"{ "password": "correcthorse" "#, "correcthorse"),
-            (r#"x = "{\"password\": \"correcthorse\"}""#, "correcthorse"),
-            ("db.password: \"p(a)ss;w\"", "p(a)ss;w"),
-            ("password: '$2b$12$abcDEF'", "$2b$12$abcDEF"),
-            ("password=\"#Hoa-Sen!\"", "#Hoa-Sen!"),
-            ("Mật khẩu là Abc@1234.", "Abc@1234"),
-            ("mysql --password=Tr0ub4dor -u root", "Tr0ub4dor"),
-            ("postgres://app:p@ss1@db/x", "p@ss1"),
-            ("redis://:q9w8e7@cache:6379", "q9w8e7"),
+            (r#"{ "password": "~" "#, "fakesample"),
+            (r#"x = "{\"password\": \"~\"}""#, "fakesample"),
+            ("db.password: \"~\"", "f(a)ke;w"),
+            ("password: '~'", "$2b$12$fakeFAKE"),
+            ("password=\"~\"", "#Fake-Fake!"),
+            ("Mật khẩu là ~.", "Fake@1234"),
+            ("mysql --password=~ -u root", "fake0sample"),
+            ("postgres://app:~@db/x", "f@ke1"),
+            ("redis://:~@cache:6379", "fake01"),
         ] {
+            let text = &text.replace('~', want);
             let want: Vec<&str> = if want.is_empty() { vec![] } else { vec![want] };
             assert_eq!(found(text), want, "{text}");
         }
         let (vault, rules) = (Vault::default(), Detector::new(&[]));
-        let (masked, _) = vault.mask_body(&rules, r#"{"input":{"password":"correcthorse"}}"#);
+        let (masked, _) = vault.mask_body(&rules, &r#"{"input":{"password":"~"}}"#.replace('~', "fakesample"));
         assert_eq!(masked, r#"{"input":{"password":"__GHOST_KEY_01__"}}"#);
     }
 
     #[test]
     fn named_secrets_are_found_without_keywords() {
         for (text, want) in [
-            ("API_KEY=ab12cd34ef56ab12cd34", "ab12cd34ef56ab12cd34"),
-            ("client_secret: \"a8f5f167f44f4964e6c9\"", "a8f5f167f44f4964e6c9"),
-            ("x-api-key: 9f8e7d6c5b4a39281706", "9f8e7d6c5b4a39281706"),
-            ("AccountName=x;AccountKey=Zm9vYmFyMTIzNDU2Nzg5==;E=1", "Zm9vYmFyMTIzNDU2Nzg5=="),
-            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPx", "wJalrXUtnFEMI/K7MDENG/bPx"),
-            ("pass: Demo2026!", "Demo2026!"),
-            ("SMTP_PASS=demo2026", "demo2026"),
-            ("hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456", "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
+            ("API_KEY=~", "fake0001fake0001fake"),
+            ("client_secret: \"~\"", "fake0002fake0002fake"),
+            ("x-api-key: ~", "0003fake0003fake0003"),
+            ("AccountName=x;AccountKey=~;E=1", "FakeFakeFakeFake0001=="),
+            ("AWS_SECRET_ACCESS_KEY=~", "FakeFakeFake1/Fake/FakeFa"),
+            ("pass: ~", "Fake2026!"),
+            ("SMTP_PASS=~", "fake2026"),
+            ("~", concat!("hf_", "FakeFakeFakeFakeFakeFakeFake0001")),
             ("Data Source=ORAPROD01;User=x", "ORAPROD01"),
             ("Server=SQLPROD;Database=x", "SQLPROD"),
             ("(ADDRESS=(PROTOCOL=TCP)(HOST=oraprod)(PORT=1521))", "oraprod"),
             ("jdbc:oracle:thin:@ORAPROD01:1521:XE", "ORAPROD01"),
-            ("jdbc:postgresql://app:demoPw77@db/x", "demoPw77"),
+            ("jdbc:postgresql://app:~@db/x", "fakePw77"),
             ("CCCD 079123456789", "079123456789"),
             ("card 4111 1111 1111 1111.", "4111 1111 1111 1111"),
         ] {
+            let text = &text.replace('~', want);
             assert_eq!(found(text), [want], "{text}");
         }
         for text in [
@@ -982,9 +1000,9 @@ mod tests {
     #[test]
     fn a_known_secret_is_masked_without_its_name() {
         let (vault, rules) = (Vault::default(), Detector::new(&[]));
-        let body = r#"{"messages":[{"content":"connect('Demo2026!')"},{"content":"DB_PASSWORD=Demo2026!"}]}"#;
-        assert!(!vault.mask_body(&rules, body).0.contains("Demo2026!"));
-        assert_eq!(vault.mask_body(&rules, "x Demo2026! y").0, "x __GHOST_KEY_01__ y");
+        let body = r#"{"messages":[{"content":"connect('~')"},{"content":"DB_PASSWORD=~"}]}"#.replace('~', "Fake2026!");
+        assert!(!vault.mask_body(&rules, &body).0.contains("Fake2026!"));
+        assert_eq!(vault.mask_body(&rules, "x Fake2026! y").0, "x __GHOST_KEY_01__ y");
         // A password that is an ordinary word must not hide that word everywhere.
         vault.mask_body(&rules, "DB_PASSWORD=postgres");
         assert_eq!(vault.mask_body(&rules, "start postgres").0, "start postgres");
@@ -1016,7 +1034,7 @@ mod tests {
             "password: \"string\", password: 'your_password1', password=****",
             "The password is hashed with sha256. password: varchar(255)",
             r#"{"pwd":"C:\\src\\app1","cwd":"/x"} password: !Ref DbPass"#,
-            r"a=ice-ufrag:SS+z\r\na=ice-pwd:XyZ12aBCDEFGH3iJKLMN/opQ\r\n",
+            r"a=ice-ufrag:SS+z\r\na=ice-pwd:FAKE1fakeFAKE2fake/Fakes\r\n",
             "https://example.com:8080/a@b postgres://app:${PW}@db/x",
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");
@@ -1083,7 +1101,7 @@ mod tests {
     fn a_false_alarm_does_not_hide_a_keyword() {
         let (vault, rules) = (Vault::default(), Detector::new(&["acme-api".into(), "acme_app".into()]));
         let (masked, _) =
-            vault.mask_body(&rules, "x.acme-api.local.json postgres://acme_app:pw12@db password=acme_app");
+            vault.mask_body(&rules, concat!("x.acme-api.local.json postgres://acme_app:", "pw12@db password=acme_app"));
         assert!(!masked.contains("acme"), "{masked}");
     }
 

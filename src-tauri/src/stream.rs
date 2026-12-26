@@ -363,7 +363,7 @@ mod tests {
     use crate::vault::Detector;
     use serde_json::json;
 
-    const KEY: &str = "sk-live-FakeSampleKey0001";
+    const KEY: &str = "sk-live-fake-sample-0001";
 
     fn vault() -> Arc<Vault> {
         let vault = Arc::new(Vault::default());

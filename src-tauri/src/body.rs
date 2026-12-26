@@ -15,21 +15,27 @@ enum Kind {
     /// UTF-16 with its byte order mark. PowerShell writes such files.
     Utf16(String),
     Binary,
+    /// Packed, but damaged, packed twice or too large to look into.
+    Sealed,
 }
 
 fn kind(bytes: &[u8]) -> Kind {
     if proto::is_text(bytes) {
         return Kind::Text;
     }
-    if proto::is_message(bytes) {
-        return Kind::Message;
-    }
-    if bytes.starts_with(&[0x1f, 0x8b, 8]) {
+    if proto::is_message(bytes) { Kind::Message } else { other_kind(bytes) }
+}
+
+/// What the bytes are if they are neither plain text nor a message.
+fn other_kind(bytes: &[u8]) -> Kind {
+    const GZIP: &[u8] = &[0x1f, 0x8b, 8];
+    if bytes.starts_with(GZIP) {
         let mut plain = vec![];
         let read = flate2::read::MultiGzDecoder::new(bytes).take(MAX_UNPACKED + 1).read_to_end(&mut plain);
-        if read.is_ok_and(|n| n as u64 <= MAX_UNPACKED) {
+        if read.is_ok_and(|n| n as u64 <= MAX_UNPACKED) && !plain.starts_with(GZIP) {
             return Kind::Gzip(plain);
         }
+        return Kind::Sealed;
     }
     let unit = match bytes {
         [0xff, 0xfe, ..] => Some(u16::from_le_bytes as fn([u8; 2]) -> u16),
@@ -46,14 +52,22 @@ fn kind(bytes: &[u8]) -> Kind {
     if std::str::from_utf8(bytes).is_err() && bytes.iter().any(binary) { Kind::Binary } else { Kind::Text }
 }
 
-/// Bytes that are not UTF-8 become the last characters of Unicode, which no text uses.
+/// Bytes that are not UTF-8 become the last characters of Unicode. So do the bytes of a text that
+/// really holds such a character.
 const STRAY: u32 = 0x10_ff00;
 
 fn to_text(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
+    let stray = |byte: u8| char::from_u32(STRAY + u32::from(byte)).expect("below the end of Unicode");
     for chunk in bytes.utf8_chunks() {
-        out.push_str(chunk.valid());
-        out.extend(chunk.invalid().iter().filter_map(|b| char::from_u32(STRAY + u32::from(*b))));
+        for c in chunk.valid().chars() {
+            if u32::from(c) < STRAY {
+                out.push(c);
+            } else {
+                out.extend(c.encode_utf8(&mut [0; 4]).bytes().map(stray));
+            }
+        }
+        out.extend(chunk.invalid().iter().copied().map(stray));
     }
     out
 }
@@ -71,10 +85,10 @@ fn to_bytes(text: &str) -> Vec<u8> {
 
 /// The texts in binary data, one per line. `##)*+578467578245:<=9;;` is a table of numbers, no text.
 fn visible(bytes: &[u8]) -> String {
-    let is_word = |c: &char| c.is_alphanumeric() || *c == ' ';
+    let is_word = |c: &char| c.is_alphanumeric() || " \t".contains(*c);
     let is_text =
         |run: &&str| run.len() >= READABLE && run.chars().filter(is_word).count() * 3 >= run.chars().count() * 2;
-    let runs = bytes.utf8_chunks().flat_map(|c| c.valid().split(char::is_control));
+    let runs = bytes.utf8_chunks().flat_map(|c| c.valid().split(|c: char| c.is_control() && c != '\t'));
     runs.filter(is_text).collect::<Vec<_>>().join("\n")
 }
 
@@ -98,13 +112,25 @@ fn pieces<'a>(bytes: &'a [u8], boundary: Option<&str>) -> Vec<&'a [u8]> {
     cuts.windows(2).map(|w| &bytes[w[0]..w[1]]).filter(|piece| !piece.is_empty()).collect()
 }
 
-/// Rewrites every text of a body. None if `f` changes a text in binary data, where another length
-/// would break the file.
+/// Rewrites every text of a body. None if it cannot: packed data is damaged, or `f` changes a text
+/// in binary data, where another length would break the file.
 pub fn edit(bytes: &[u8], boundary: Option<&str>, f: &mut Edit) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     for piece in pieces(bytes, boundary) {
         let new = match kind(piece) {
-            Kind::Message => Some(proto::edit(piece, f)?),
+            Kind::Message => {
+                let mut changes = 0;
+                let new = proto::edit(piece, &mut |path, text| {
+                    let (new, n) = f(path, text);
+                    changes += n;
+                    (new, n)
+                })?;
+                // A short text in an old encoding can read as a message by chance.
+                match other_kind(piece) {
+                    Kind::Text if changes == 0 => Some(to_bytes(&f(&[], &to_text(piece)).0)),
+                    _ => Some(new),
+                }
+            }
             Kind::Gzip(plain) => {
                 let new = edit(&plain, None, f)?;
                 (new != plain).then(|| {
@@ -124,6 +150,7 @@ pub fn edit(bytes: &[u8], boundary: Option<&str>, f: &mut Edit) -> Option<Vec<u8
                 let (new, n) = f(&[], &to_text(piece));
                 (n > 0).then(|| to_bytes(&new))
             }
+            Kind::Sealed => return None,
             Kind::Binary => {
                 let text = visible(piece);
                 if !text.is_empty() && f(&[], &text).1 > 0 {
@@ -146,8 +173,8 @@ pub fn readable(bytes: &[u8], boundary: Option<&str>) -> String {
         Kind::Gzip(plain) => readable(&plain, None),
         Kind::Utf16(text) => text,
         Kind::Text => String::from_utf8_lossy(piece).into_owned(),
-        Kind::Binary if alone => String::new(),
-        Kind::Binary => format!("[{} bytes of binary data]", piece.len()),
+        Kind::Binary | Kind::Sealed if alone => String::new(),
+        Kind::Binary | Kind::Sealed => format!("[{} bytes of binary data]", piece.len()),
     };
     pieces.into_iter().map(show).collect()
 }
@@ -155,7 +182,7 @@ pub fn readable(bytes: &[u8], boundary: Option<&str>) -> String {
 /// How many bytes only had their visible texts checked.
 pub fn binary(bytes: &[u8], boundary: Option<&str>) -> usize {
     let size = |piece: &[u8]| match kind(piece) {
-        Kind::Binary => piece.len(),
+        Kind::Binary | Kind::Sealed => piece.len(),
         Kind::Gzip(plain) => binary(&plain, None),
         _ => 0,
     };
@@ -170,7 +197,7 @@ mod tests {
     fn a_body_without_findings_comes_back_byte_for_byte() {
         let form = b"pre--b\r\nA: 1\r\n\r\n\xff\x00\r\n--b\r\n\r\ntext\r\n--b--\r\nend";
         let all: Vec<u8> = (0..=255).chain(0..=255).collect();
-        for bytes in [&form[..], &all, b"caf\xe9", b"--b", b"--b--b\r\n\r\n", b"\xff\xfea", b"\x1f\x8b\x08oops", b""] {
+        for bytes in [&form[..], &all, b"caf\xe9", b"--b", b"--b--b\r\n\r\n", b"\xff\xfea", b""] {
             for boundary in [None, Some("b"), Some("")] {
                 assert_eq!(pieces(bytes, boundary).concat(), bytes);
                 assert_eq!(edit(bytes, boundary, &mut |_, t| (t.into(), 0)).unwrap(), bytes);
@@ -188,5 +215,25 @@ mod tests {
         for noise in [&b"\x00\xffshort\x00"[..], b"\x00\xff###)*+578467578245:<=9;;345 \x00"] {
             assert!(edit(noise, None, &mut |_, t| (t.into(), 1)).is_some());
         }
+    }
+
+    #[test]
+    fn a_character_like_the_stand_ins_keeps_its_bytes() {
+        let body = |name: &str| [&b"\xe9 "[..], "\u{10ff41} ".as_bytes(), name.as_bytes()].concat();
+        let new = edit(&body("mai"), None, &mut |_, t| (t.replace("mai", "user_01"), 1));
+        assert_eq!(new.unwrap(), body("user_01"));
+    }
+
+    #[test]
+    fn packed_data_that_cannot_be_unpacked_is_refused() {
+        let mut gzip = vec![];
+        let text = &b"mai@harborline.example 10.1.2.3"[..];
+        flate2::read::GzEncoder::new(text, flate2::Compression::fast()).read_to_end(&mut gzip).unwrap();
+        assert!(edit(&gzip, None, &mut |_, t| (t.into(), 0)).is_some());
+        assert!(edit(&gzip[..gzip.len() - 9], None, &mut |_, t| (t.into(), 0)).is_none());
+        // A file can unpack to itself without end.
+        let mut twice = vec![];
+        flate2::read::GzEncoder::new(&gzip[..], flate2::Compression::fast()).read_to_end(&mut twice).unwrap();
+        assert!(edit(&twice, None, &mut |_, t| (t.into(), 0)).is_none());
     }
 }

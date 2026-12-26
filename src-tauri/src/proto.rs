@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use crate::vault::Detector;
 
-    const KEY: &str = "sk-live-FakeSampleKey0001";
+    const KEY: &str = "sk-live-fake-sample-0001";
 
     fn vault() -> Arc<Vault> {
         let vault = Arc::new(Vault::default());
@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn a_text_that_looks_like_a_message_is_still_masked() {
         // "* " reads as field 5 with 32 bytes, which would cut the value in two.
-        let text = "* sk-live-FakeSampleKey000112345678";
+        let text = "* sk-live-fake-sample-key-0000000100";
         let text = &text[..34];
         assert!(fields(text.as_bytes()).is_some());
         for text in [text, &format!("{}{}", "jB", "a".repeat(66))] {

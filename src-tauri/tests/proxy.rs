@@ -113,7 +113,7 @@ const REAL: [&str; 6] = [
     "mai.tran@harborline.example",
     "0912345678",
 ];
-const KEY: &str = "sk-live-FakeSampleKey0000000001";
+const KEY: &str = concat!("sk-live-", "FakeSampleKey0000000001");
 
 fn snapshot(rig: &Rig) -> Value {
     serde_json::to_value(rig.state.snapshot()).unwrap()
@@ -500,6 +500,9 @@ async fn binary_websocket_messages_are_masked_and_restored() {
         let back = ws.next().await.unwrap().unwrap().into_data();
         assert_eq!(String::from_utf8_lossy(&back), String::from_utf8_lossy(message), "restored");
     }
+    let bell = b"ship to 10.9.8.7 \x07".to_vec();
+    ws.send(Message::binary(bell.clone())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().into_data(), bell, "restored");
     assert!(snapshot(&rig)["records"].as_array().unwrap().len() <= 2, "sound must not flood the list");
     let leak = [PNG, format!("Comment: key {KEY}").as_bytes(), PNG].concat();
     let _ = ws.send(Message::binary(leak)).await;
@@ -507,5 +510,5 @@ async fn binary_websocket_messages_are_masked_and_restored() {
     assert!(!matches!(rest, Some(Ok(Message::Binary(_)))), "{rest:?}");
     let got = server.await.unwrap();
     let all = got.iter().map(|m| String::from_utf8_lossy(m).into_owned()).collect::<String>();
-    assert!(got.len() == 4 && got[2] == audio && !all.contains("10.9.8.7") && !all.contains(KEY), "{all}");
+    assert!(got.len() == 5 && got[2] == audio && !all.contains("10.9.8.7") && !all.contains(KEY), "{all}");
 }

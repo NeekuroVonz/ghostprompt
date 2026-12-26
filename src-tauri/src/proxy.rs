@@ -299,7 +299,7 @@ impl Handler {
         let Some(body) = body.map(Bytes::from) else {
             return Err(refuse(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "GhostPrompt found private data in a binary file and cannot replace it there, so nothing was sent.",
+                "A file in this request shows private data that cannot be replaced there, or GhostPrompt could not unpack it, so nothing was sent.",
             ));
         };
         parts.headers.remove(header::TRANSFER_ENCODING);
@@ -676,7 +676,7 @@ impl WebSocketHandler for Handler {
             let pack = |text: String| if is_binary { Message::binary(text) } else { Message::text(text) };
             let message = match message {
                 Ok(Message::Binary(bytes)) if watched && !outgoing => match std::str::from_utf8(&bytes) {
-                    Ok(text) if proto::is_text(&bytes) => Ok(Message::text(text)),
+                    Ok(text) if proto::is_text(&bytes) || !proto::is_message(&bytes) => Ok(Message::text(text)),
                     _ => {
                         let vault = self.state.vault.clone();
                         let redact = self.state.config().redact_secrets;
