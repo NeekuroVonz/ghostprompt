@@ -66,7 +66,7 @@ export default function App() {
     <div className="flex min-h-full flex-col gap-3 p-4 lg:h-full lg:min-h-0 lg:px-6">
       <header className="flex flex-wrap items-center gap-x-6 gap-y-3">
         <div className="flex items-center gap-4">
-          <Switch on={s.shield} label="Shield" onChange={(on) => run("set_shield", { on })} disabled={!!s.proxyError && !s.shield} />
+          <Switch on={s.shield} label="Shield" onChange={(on) => run("set_shield", { on })} disabled={!!s.proxyError} />
           <div>
             <h1 className="text-2xl font-semibold leading-tight tracking-tight">GhostPrompt</h1>
             <p className={`text-[15px] font-medium leading-tight ${s.shield ? "text-restored" : "text-danger"}`}>
@@ -92,12 +92,7 @@ export default function App() {
         </div>
       </header>
 
-      {s.proxyError && (
-        <Notice tone="danger">
-          {s.proxyError}
-          {s.shield && " AI apps stay blocked. Restart GhostPrompt, or turn the shield off to connect without masking."}
-        </Notice>
-      )}
+      {s.proxyError && <Notice tone="danger">{s.proxyError}</Notice>}
       {s.crashes > seenCrashes && (
         <Notice tone="danger" actions={<Button onClick={() => setSeenCrashes(s.crashes)}>Dismiss</Button>}>
           An internal error stopped a connection. The shield is still on. If an AI app keeps failing, restart GhostPrompt.

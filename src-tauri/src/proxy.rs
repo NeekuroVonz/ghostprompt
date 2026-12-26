@@ -83,6 +83,15 @@ fn tls_config() -> Result<ClientConfig, hudsucker::rustls::Error> {
 }
 
 pub async fn serve(state: Arc<Shared>, listener: TcpListener, ca: &Ca) -> Result<(), String> {
+    prepare(state, listener, ca).await?.await
+}
+
+/// Everything that can fail happens here, before any traffic is sent to the proxy. The result runs it.
+pub async fn prepare(
+    state: Arc<Shared>,
+    listener: TcpListener,
+    ca: &Ca,
+) -> Result<impl Future<Output = Result<(), String>> + Send + use<>, String> {
     let mock_addr = mock::spawn().await.map_err(|e| format!("Mock LLM did not start: {e}"))?;
     let handler = Handler { state, mock_addr, tls: None, exchange: None, ws_records: Arc::default() };
     let tls = tls_config().map_err(|e| e.to_string())?;
@@ -93,7 +102,7 @@ pub async fn serve(state: Arc<Shared>, listener: TcpListener, ca: &Ca) -> Result
         .https_or_http()
         .enable_all_versions()
         .wrap_connector(tcp);
-    Proxy::builder()
+    let proxy = Proxy::builder()
         .with_listener(listener)
         .with_ca(ca.authority().map_err(|e| e.to_string())?)
         .with_http_connector(https)
@@ -101,10 +110,8 @@ pub async fn serve(state: Arc<Shared>, listener: TcpListener, ca: &Ca) -> Result
         .with_http_handler(handler.clone())
         .with_websocket_handler(handler)
         .build()
-        .map_err(|e| e.to_string())?
-        .start()
-        .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(async move { proxy.start().await.map_err(|e| e.to_string()) })
 }
 
 #[derive(Clone)]

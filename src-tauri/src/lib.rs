@@ -179,17 +179,24 @@ fn start_proxy(state: &Arc<Shared>) -> Result<(), String> {
     let listener = state::listen().map_err(|e| {
         format!("Ports 8787 to 8796 are not available. Close a program that uses one and restart GhostPrompt. ({e})")
     })?;
+    let running = tauri::async_runtime::block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        proxy::prepare(state.clone(), listener, &ca).await
+    })
+    .map_err(|e| format!("The proxy could not start: {e}"))?;
     let state = state.clone();
     tauri::async_runtime::spawn(async move {
-        let result = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => proxy::serve(state.clone(), listener, &ca).await,
-            Err(e) => Err(e.to_string()),
+        let error = match tauri::async_runtime::spawn(running).await {
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => "it ended".into(),
+            Err(error) => error.to_string(),
         };
-        if let Err(error) = result {
-            // The shield stays as it is: AI apps get no connection until the user turns it off.
-            *state.proxy_error.lock().held() = Some(format!("The proxy stopped: {error}."));
-            state.notify("The proxy stopped", "AI apps are blocked. Open GhostPrompt to decide.");
-        }
+        // The proxy also serves the PAC file. Without it the system connects directly, so the shield
+        // must not look as if it were on.
+        let _ = set_shield_state(&state, false);
+        *state.proxy_error.lock().held() =
+            Some(format!("The proxy stopped, so AI apps now connect without masking. Restart GhostPrompt. ({error})"));
+        state.notify("AI apps are not protected", "The proxy stopped. Close your AI apps and restart GhostPrompt.");
     });
     Ok(())
 }
