@@ -6,6 +6,7 @@ use regex::{Captures, Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
     sync::{Arc, LazyLock, RwLock},
@@ -156,6 +157,28 @@ fn is_placeholder(value: &str) -> bool {
         || WORDS.contains(&format!(" {word} "))
         || lower.contains("your")
         || lower.starts_with("example")
+}
+
+/// Colors of a terminal, also as they are written in JSON and in code.
+static COLOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\x1b|\\u001[bB]|\\x1[bB]|\\033|\\e)\[[0-9;]*[A-Za-z]").unwrap());
+
+/// The text without colors, which would hide the start of a value or cut it in two, and a function
+/// that finds a range of it in the original.
+fn without_colors(text: &str) -> (Cow<'_, str>, impl Fn(Range<usize>) -> Range<usize>) {
+    // Where each color was in the plain text, and where the original goes on behind it.
+    let (mut plain, mut cuts, mut last) = (String::new(), vec![], 0);
+    for m in COLOR.find_iter(text) {
+        plain.push_str(&text[last..m.start()]);
+        cuts.push((plain.len(), m.end()));
+        last = m.end();
+    }
+    let plain = if last == 0 { Cow::Borrowed(text) } else { Cow::Owned(plain + &text[last..]) };
+    (plain, move |range| {
+        let back = |at, colors: usize| colors.checked_sub(1).map_or(at, |i| cuts[i].1 + at - cuts[i].0);
+        let start = back(range.start, cuts.partition_point(|(at, _)| *at <= range.start));
+        start..back(range.end, cuts.partition_point(|(at, _)| *at < range.end))
+    })
 }
 
 /// All rules compiled into one leftmost-first pattern, so overlapping rules never double-mask.
@@ -473,7 +496,9 @@ impl Vault {
     /// Remembers table names and passwords, so that they are also masked where nothing around
     /// them gives them away. A password that a tool call wrote into a file comes back like that.
     fn learn(&self, rules: &Detector, key: &str, text: &str) -> Found {
-        let found = Found { spans: rules.spans(text), tables: sql::tables(text) };
+        let (plain, original) = without_colors(text);
+        let spans = rules.spans(&plain).into_iter().map(|(r, kind)| (original(r), kind)).collect();
+        let found = Found { spans, tables: sql::tables(&plain).into_iter().map(&original).collect() };
         let mut names: Vec<(Kind, &str)> = found.tables.iter().map(|r| (Kind::Table, &text[r.clone()])).collect();
         if TABLE_KEY.is_match(key) && IDENTIFIER.is_match(text) {
             names.push((Kind::Table, text));
@@ -867,6 +892,28 @@ mod tests {
         let (masked, hits) = vault.mask_body(&rules, text);
         assert_eq!(vault.unmask_text(&masked, false, false), text, "round trip");
         hits.into_iter().map(|h| h.original).collect()
+    }
+
+    #[test]
+    fn coloured_terminal_output_does_not_hide_a_value() {
+        for (text, want) in [
+            ("\u{1b}[31msk-live-FakeSampleKey0001\u{1b}[0m", "sk-live-FakeSampleKey0001"),
+            ("\u{1b}[01;31m\u{1b}[Kmai@harborline.example\u{1b}[m\u{1b}[K", "mai@harborline.example"),
+            (
+                "mai@\u{1b}[01;31m\u{1b}[Kharborline\u{1b}[m\u{1b}[K.example",
+                "mai@\u{1b}[01;31m\u{1b}[Kharborline\u{1b}[m\u{1b}[K.example",
+            ),
+            ("host \u{1b}[1m10.1.2.3\u{1b}[0m", "10.1.2.3"),
+            ("call \u{1b}[32m0912345678\u{1b}[0m", "0912345678"),
+            ("API_KEY=\u{1b}[32mab12cd34ef56ab12cd34\u{1b}[0m", "ab12cd34ef56ab12cd34"),
+            ("\u{1b}[32mDB_PASSWORD\u{1b}[0m=correcthorse", "correcthorse"),
+        ] {
+            assert_eq!(found(text), [want], "{text:?}");
+            let json = serde_json::json!({ "a": text }).to_string();
+            assert_eq!(Vault::exposed(&Detector::new(&[]), &json)[0].original, want, "in JSON: {text:?}");
+            let escaped = Vault::exposed(&Detector::new(&[]), &format!("log: {json}")).len();
+            assert_eq!(escaped, 1, "in JSON inside a text: {text:?}");
+        }
     }
 
     #[test]

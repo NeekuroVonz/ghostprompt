@@ -2,6 +2,7 @@
 //! file holds rules and switches, never intercepted values.
 
 use crate::{
+    body,
     guard::Finding,
     proto::{self, Service},
     stream::push_capped,
@@ -104,7 +105,6 @@ impl Default for Config {
                 // Cursor, but not its sign-in pages
                 "api*.cursor.sh",
                 "*.api*.cursor.sh",
-                "httpbin.org",
                 DEMO_HOST,
             ]),
             // Everything common is detected by the rules; keywords are for names only the company knows.
@@ -360,10 +360,7 @@ impl Shared {
     /// Returns the payload to send and the id of its record.
     pub fn outbound(&self, method: &str, host: &str, path: &str, body: &str) -> (String, u64) {
         if is_sign_in(host, path) || asks_for_token(body) {
-            let note = "Sign-in request: sent without masking. Its content is not shown or kept.";
-            let blank = self.blank(method, host, path);
-            let id = self.add_record(Record { note: Some(note.into()), sign_in: true, ..blank });
-            return (body.to_owned(), id);
+            return (body.to_owned(), self.add_sign_in(method, host, path));
         }
         let shielded = self.shield.load(Relaxed);
         let rules = self.rules();
@@ -386,6 +383,51 @@ impl Shared {
         (sent, id)
     }
 
+    fn add_sign_in(&self, method: &str, host: &str, path: &str) -> u64 {
+        let note = "Sign-in request: sent without masking. Its content is not shown or kept.";
+        self.add_record(Record { note: Some(note.into()), sign_in: true, ..self.blank(method, host, path) })
+    }
+
+    /// The same for a body that may be something else than text. `boundary` splits a form.
+    /// `record` is set when the body belongs to a request that is already listed. Returns None
+    /// instead of the body if it holds a value that cannot be replaced, so it must not be sent.
+    pub fn outbound_bytes(
+        &self,
+        (method, host, path): (&str, &str, &str),
+        boundary: Option<&str>,
+        record: Option<u64>,
+        bytes: &[u8],
+    ) -> (Option<Vec<u8>>, u64) {
+        if is_sign_in(host, path) {
+            return (Some(bytes.to_vec()), record.unwrap_or_else(|| self.add_sign_in(method, host, path)));
+        }
+        if proto::is_text(bytes)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            let (sent, id) = self.outbound(method, host, path, text);
+            return (Some(sent.into()), id);
+        }
+        let id = record.unwrap_or_else(|| self.add_record(self.blank(method, host, path)));
+        let sent = self.rewrite(id, host, Service::of(path), bytes, &|b, f| body::edit(b, boundary, f), &|b| {
+            body::readable(b, boundary)
+        });
+        let binary = body::binary(bytes, boundary);
+        let note = match &sent {
+            None => "Not sent: a binary file in it shows private data, which GhostPrompt cannot replace there.".into(),
+            Some(_) if binary > 0 => {
+                format!("Binary data ({binary} bytes): only the texts visible in it were checked.")
+            }
+            Some(_) => return (sent, id),
+        };
+        self.update(Some(id), |r| {
+            r.note = Some(note);
+            if sent.is_none() {
+                r.phase = Phase::Failed;
+            }
+        });
+        (sent, id)
+    }
+
     fn is_issued(&self, host: &str, text: &str) -> bool {
         self.issued.lock().unwrap().contains(&(host.to_owned(), text.to_owned()))
     }
@@ -401,10 +443,22 @@ impl Shared {
 
     /// The same for one protobuf message of request `id`. None if the message cannot be read.
     pub fn outbound_proto(&self, id: u64, host: &str, service: Service, message: &[u8]) -> Option<Vec<u8>> {
+        self.rewrite(id, host, service, message, &proto::edit, &proto::readable)
+    }
+
+    fn rewrite(
+        &self,
+        id: u64,
+        host: &str,
+        service: Service,
+        message: &[u8],
+        edit: &proto::Walk,
+        readable: &dyn Fn(&[u8]) -> String,
+    ) -> Option<Vec<u8>> {
         let shielded = self.shield.load(Relaxed);
         let rules = self.rules();
         let pass = |hits: &mut Vec<Hit>| {
-            proto::edit(message, &mut |path, text| {
+            edit(message, &mut |path, text| {
                 if service.is_signed(true, path) || self.is_issued(host, text) {
                     return (text.into(), 0);
                 }
@@ -413,13 +467,17 @@ impl Shared {
                 } else {
                     (text.into(), Vault::exposed(&rules, text))
                 };
-                let n = found.len();
+                let n = if shielded { found.len() } else { 0 };
                 hits.extend(found);
                 (new, n)
             })
         };
         // First learn from the whole message: a name may be used before the SQL that reveals it.
-        pass(&mut vec![])?;
+        let mut hits = vec![];
+        if pass(&mut hits).is_none() {
+            self.update(Some(id), |r| r.hits = unique(std::mem::take(&mut r.hits), hits));
+            return None;
+        }
         let mut hits = vec![];
         let sent = pass(&mut hits)?;
         let hits = unique(vec![], hits);
@@ -428,7 +486,7 @@ impl Shared {
         } else {
             self.stats.leaked.fetch_add(hits.iter().map(|h| h.original.len() as u64).sum(), Relaxed);
         }
-        let (original, masked) = (proto::readable(message), proto::readable(&sent));
+        let (original, masked) = (readable(message), readable(&sent));
         if !original.is_empty() {
             self.update(Some(id), |r| {
                 r.hits = unique(std::mem::take(&mut r.hits), hits);
@@ -743,7 +801,7 @@ mod tests {
             ("claude.ai.evil.vn", "/api/auth/send_magic_link"),
             ("api.anthropic.com", "/v1/oauth/token/more"),
             ("api.anthropic.com", "/v1/messages"),
-            ("httpbin.org", "/api/auth/login"),
+            ("ai.harborline.example", "/api/auth/login"),
         ] {
             assert!(!sent(host, path).0.contains("mai.tran"), "{host}{path} was not masked");
         }
@@ -772,7 +830,8 @@ mod tests {
         ] {
             assert!(state.is_ai_host(host), "{host}");
         }
-        for host in ["www.googleapis.com", "oauth2.googleapis.com", "prod.authentication.cursor.sh"] {
+        // A public echo service would hand the real values to any web page that asks it.
+        for host in ["httpbin.org", "www.googleapis.com", "oauth2.googleapis.com", "prod.authentication.cursor.sh"] {
             assert!(!state.is_ai_host(host), "{host}");
         }
     }

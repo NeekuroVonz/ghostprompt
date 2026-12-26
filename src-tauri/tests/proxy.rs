@@ -348,3 +348,164 @@ async fn a_two_way_protobuf_stream_is_masked_message_by_message() {
     let _ = tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut rest)).await.expect("still open");
     assert!(!String::from_utf8_lossy(&rest).contains("raw"));
 }
+
+/// A server that keeps the raw bytes of one request and answers `{}`.
+async fn raw_upstream() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![];
+        loop {
+            let mut chunk = [0; 4096];
+            let n = tcp.read(&mut chunk).await.unwrap();
+            bytes.extend_from_slice(&chunk[..n]);
+            let Some(end) = find(&bytes, b"\r\n\r\n") else { continue };
+            let head = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+            let length = head
+                .split("content-length: ")
+                .nth(1)
+                .map_or(0, |l| l.lines().next().unwrap().trim().parse::<usize>().unwrap());
+            if n == 0 || bytes.len() >= end + 4 + length {
+                break;
+            }
+        }
+        tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        bytes
+    });
+    (addr, seen)
+}
+
+fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
+    bytes.windows(what.len()).position(|w| w == what)
+}
+
+/// Sends `body` to an AI host. Returns the status line and the body that arrived there.
+async fn post(rig: &Rig, headers: &str, body: &[u8]) -> (String, Option<Vec<u8>>) {
+    let (addr, seen) = raw_upstream().await;
+    let reply = send(rig.proxy, &format!("POST http://{addr}/v1 HTTP/1.1\r\nhost: {addr}\r\n{headers}"), body).await;
+    let status = reply.lines().next().unwrap().to_owned();
+    if !status.contains("200") {
+        return (status, None);
+    }
+    let seen = seen.await.unwrap();
+    let start = find(&seen, b"\r\n\r\n").unwrap() + 4;
+    (status, Some(seen[start..].to_vec()))
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\xff\xfe\x80\0";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_header_does_not_switch_masking_off() {
+    let rig = rig(true).await;
+    for upgrade in ["h2c", "websocket", "foo, websocket"] {
+        let (_, sent) = post(&rig, &format!("upgrade: {upgrade}\r\n"), b"ping 10.9.8.7").await;
+        let sent = String::from_utf8(sent.unwrap()).unwrap();
+        assert!(!sent.contains("10.9.8.7"), "upgrade: {upgrade}: {sent}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_with_a_picture_is_still_masked() {
+    let rig = rig(true).await;
+    let form = |ip: &str| {
+        let text = format!("--XyZ\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nping {ip}\r\n--XyZ\r\n");
+        let file = b"Content-Disposition: form-data; name=\"f\"\r\n\r\n";
+        [text.as_bytes(), file, PNG, b"\r\n--XyZ--\r\n"].concat()
+    };
+    let (_, sent) = post(&rig, "content-type: multipart/form-data; boundary=\"XyZ\"\r\n", &form("10.9.8.7")).await;
+    assert_eq!(String::from_utf8_lossy(&sent.unwrap()), String::from_utf8_lossy(&form("192.0.2.1")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_in_other_forms_are_masked_or_refused() {
+    use std::io::Read;
+    let rig = rig(true).await;
+    let utf16 = |t: &str| [vec![0xff, 0xfe], t.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+    let (_, sent) = post(&rig, "", &utf16("ping 10.9.8.7 ngày")).await;
+    assert_eq!(sent.unwrap(), utf16("ping 192.0.2.1 ngày"));
+
+    let latin1 = |ip: &str| [&b"caf\xe9 "[..], ip.as_bytes(), b" \xe0 la carte"].concat();
+    let (_, sent) = post(&rig, "content-type: application/json\r\n", &latin1("10.9.8.7")).await;
+    assert_eq!(sent.unwrap(), latin1("192.0.2.1"));
+
+    let mut gzip = vec![];
+    flate2::read::GzEncoder::new(&b"{\"ip\":\"10.9.8.7\"}"[..], flate2::Compression::fast())
+        .read_to_end(&mut gzip)
+        .unwrap();
+    let (_, sent) = post(&rig, "content-type: application/octet-stream\r\n", &gzip).await;
+    let mut plain = String::new();
+    flate2::read::GzDecoder::new(&sent.unwrap()[..]).read_to_string(&mut plain).unwrap();
+    assert_eq!(plain, "{\"ip\":\"192.0.2.1\"}");
+
+    // Labelled as protobuf, but something else.
+    let (_, sent) = post(&rig, "content-type: application/x-protobuf\r\n", b"ping 10.9.8.7").await;
+    assert_eq!(sent.unwrap(), b"ping 192.0.2.1");
+
+    let (_, sent) = post(&rig, "content-type: image/png\r\n", PNG).await;
+    assert_eq!(sent.unwrap(), PNG, "a clean picture passes unchanged");
+    let tagged = [PNG, format!("Comment: key {KEY}").as_bytes(), PNG].concat();
+    let (status, sent) = post(&rig, "content-type: image/png\r\n", &tagged).await;
+    assert!(status.contains("415") && sent.is_none(), "{status}");
+    let list = snapshot(&rig);
+    assert_eq!(list["records"][0]["phase"], "failed");
+    let record = rig.state.record(list["records"][0]["id"].as_u64().unwrap()).unwrap();
+    assert!(record.note.unwrap().contains("Not sent") && record.hits.len() == 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_is_masked_restored_and_keeps_its_trailers() {
+    let rig = rig(true).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut client = TcpStream::connect(rig.proxy).await.unwrap();
+    let kind = "content-type: application/grpc\r\ntransfer-encoding: chunked\r\n";
+    let chunk = |data: &[u8]| [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat();
+    let head = format!("POST http://{addr}/x HTTP/1.1\r\nhost: {addr}\r\nte: trailers\r\n{kind}\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&[chunk(&frame("ship to 10.9.8.7")), b"0\r\n\r\n".to_vec()].concat()).await.unwrap();
+    let (mut upstream, _) = server.accept().await.unwrap();
+    assert!(!read_until(&mut upstream, "ship to").await.contains("10.9.8.7"));
+    upstream.write_all(format!("HTTP/1.1 200 OK\r\ntrailer: grpc-status\r\n{kind}\r\n").as_bytes()).await.unwrap();
+    upstream.write_all(&chunk(&frame("sent to 192.0.2.1"))).await.unwrap();
+    upstream.write_all(b"0\r\ngrpc-status: 0\r\n\r\n").await.unwrap();
+    let reply = read_until(&mut client, "0\r\nGrpc-Status: 0").await;
+    assert!(reply.contains("sent to 10.9.8.7"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_websocket_messages_are_masked_and_restored() {
+    let rig = rig(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+        let mut got = vec![];
+        while let Some(Ok(message)) = ws.next().await {
+            if message.is_binary() {
+                got.push(message.clone().into_data().to_vec());
+                ws.send(message).await.unwrap();
+            }
+        }
+        got
+    });
+    let tcp = connect(rig.proxy, addr).await;
+    let (mut ws, _) = client_async(format!("ws://{addr}/v1/live"), tcp).await.unwrap();
+    let proto = frame("ship to 10.9.8.7")[5..].to_vec();
+    let audio = PNG.repeat(20);
+    for message in [&b"{\"input\":\"ping 10.9.8.7\"}"[..], &proto, &audio, &audio] {
+        ws.send(Message::binary(message.to_vec())).await.unwrap();
+        let back = ws.next().await.unwrap().unwrap().into_data();
+        assert_eq!(String::from_utf8_lossy(&back), String::from_utf8_lossy(message), "restored");
+    }
+    assert!(snapshot(&rig)["records"].as_array().unwrap().len() <= 2, "sound must not flood the list");
+    let leak = [PNG, format!("Comment: key {KEY}").as_bytes(), PNG].concat();
+    let _ = ws.send(Message::binary(leak)).await;
+    let rest = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("the socket must close");
+    assert!(!matches!(rest, Some(Ok(Message::Binary(_)))), "{rest:?}");
+    let got = server.await.unwrap();
+    let all = got.iter().map(|m| String::from_utf8_lossy(m).into_owned()).collect::<String>();
+    assert!(got.len() == 4 && got[2] == audio && !all.contains("10.9.8.7") && !all.contains(KEY), "{all}");
+}

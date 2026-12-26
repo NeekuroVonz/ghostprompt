@@ -1,5 +1,6 @@
 //! GhostPrompt desktop app: window, tray and commands around the proxy.
 
+pub mod body;
 pub mod ca;
 pub mod guard;
 pub mod mock;

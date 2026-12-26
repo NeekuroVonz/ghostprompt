@@ -4,16 +4,20 @@
 use crate::{
     ca::Ca,
     mock,
-    proto::{Frame, Frames, ProtoReply, Service},
-    state::{DEMO_HOST, Phase, Record, Shared, snippet},
+    proto::{self, Frame, Frames, ProtoReply, Service},
+    state::{DEMO_HOST, Phase, Shared, snippet},
     stream::{Rewriter, SseRewriter},
 };
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, Limited, StreamBody};
 use hudsucker::{
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler, decode_request,
     decode_response,
     futures::{Sink, SinkExt, Stream, StreamExt, stream},
-    hyper::{Method, Request, Response, StatusCode, Uri, body::Bytes, header},
+    hyper::{
+        Method, Request, Response, StatusCode, Uri,
+        body::{Body as _, Bytes, Frame as Piece},
+        header,
+    },
     hyper_util::{
         self,
         client::legacy::connect::{HttpConnector, dns::Name},
@@ -163,17 +167,14 @@ impl Drop for TlsWatch {
 enum Wire {
     Text,
     Proto,
-    /// Connect protocol: frames that hold protobuf messages.
+    /// Connect and gRPC: frames that hold protobuf messages.
     Frames,
-    /// Not read: gRPC ends in trailers, which this proxy does not carry over a rewritten body.
-    Grpc,
 }
 
 fn wire(headers: &header::HeaderMap) -> Wire {
     let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
     match kind {
-        k if k.starts_with("application/grpc") => Wire::Grpc,
-        k if k.starts_with("application/connect+proto") => Wire::Frames,
+        k if k.starts_with("application/grpc") || k.starts_with("application/connect+proto") => Wire::Frames,
         k if k.contains("proto") => Wire::Proto,
         _ => Wire::Text,
     }
@@ -198,8 +199,25 @@ async fn pack(encoding: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn uninspected(size: usize) -> String {
-    format!("Binary body ({size} bytes): forwarded without inspection.")
+/// What separates the parts of a form.
+fn boundary(headers: &header::HeaderMap) -> Option<String> {
+    let kind = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let name = kind.to_ascii_lowercase().starts_with("multipart/").then_some("boundary=")?;
+    let value = &kind[kind.to_ascii_lowercase().find(name)? + name.len()..];
+    match value.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => value.split([';', ' ']).next(),
+    }
+    .map(str::to_owned)
+}
+
+/// The same test as in hudsucker, which carries such a request on as a WebSocket and drops its body.
+fn is_websocket(headers: &header::HeaderMap) -> bool {
+    let holds = |name, word: &str| {
+        let all = headers.get_all(name).iter().flat_map(|v| v.as_bytes().split(|b| *b == b','));
+        all.into_iter().any(|v| v.trim_ascii().eq_ignore_ascii_case(word.as_bytes()))
+    };
+    holds(header::CONNECTION, "upgrade") && holds(header::UPGRADE, "websocket")
 }
 
 fn unreadable(why: &str) -> hudsucker::Error {
@@ -226,7 +244,8 @@ impl Handler {
         let (mut parts, body) = req.into_parts();
         let kind = wire(&parts.headers);
         if kind == Wire::Frames {
-            let packed = parts.headers.get("connect-content-encoding").map(|v| v.as_bytes());
+            let packed = ["connect-content-encoding", "grpc-encoding"].iter().find_map(|h| parts.headers.get(*h));
+            let packed = packed.map(|v| v.as_bytes());
             if !matches!(packed, None | Some(b"identity" | b"gzip")) {
                 return Err(refuse(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -235,22 +254,17 @@ impl Handler {
             }
             let gzip = packed == Some(b"gzip");
             parts.headers.remove("connect-accept-encoding");
+            parts.headers.remove("grpc-accept-encoding");
             parts.headers.remove(header::CONTENT_LENGTH);
             let id = self.state.add_record(self.state.blank(parts.method.as_str(), host, parts.uri.path()));
-            let body = Body::from_stream(mask_frames(
+            let body = Body::from(StreamBody::new(mask_frames(
                 body,
                 self.state.clone(),
                 id,
                 host.into(),
                 Service::of(parts.uri.path()),
                 gzip,
-            ));
-            return Ok((Request::from_parts(parts, body), Some(id)));
-        }
-        if kind == Wire::Grpc {
-            let note = "gRPC body: forwarded without inspection.".to_owned();
-            let blank = self.state.blank(parts.method.as_str(), host, parts.uri.path());
-            let id = self.state.add_record(Record { note: Some(note), ..blank });
+            )));
             return Ok((Request::from_parts(parts, body), Some(id)));
         }
         let bytes = Limited::new(body, MAX_REQUEST)
@@ -269,24 +283,24 @@ impl Handler {
             return Ok((Request::from_parts(parts, Body::empty()), None));
         }
         let (method, path) = (parts.method.as_str(), parts.uri.path());
-        let blank = self.state.blank(method, host, path);
         let (body, id) = match std::str::from_utf8(&bytes) {
-            _ if kind == Wire::Proto => {
-                let id = self.state.add_record(blank);
-                let sent = self.state.outbound_proto(id, host, Service::of(path), &bytes);
-                if sent.is_none() {
-                    self.state.update(Some(id), |r| r.note = Some(uninspected(bytes.len())));
-                }
-                (sent.map_or(bytes, Bytes::from), id)
+            _ if kind == Wire::Proto && proto::is_message(&bytes) => {
+                let id = self.state.add_record(self.state.blank(method, host, path));
+                (self.state.outbound_proto(id, host, Service::of(path), &bytes), id)
             }
             Ok(text) => {
                 let (sent, id) = self.state.outbound(method, host, path, text);
-                (Bytes::from(sent), id)
+                (Some(sent.into()), id)
             }
             Err(_) => {
-                let note = Some(uninspected(bytes.len()));
-                (bytes, self.state.add_record(Record { note, ..blank }))
+                self.state.outbound_bytes((method, host, path), boundary(&parts.headers).as_deref(), None, &bytes)
             }
+        };
+        let Some(body) = body.map(Bytes::from) else {
+            return Err(refuse(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "GhostPrompt found private data in a binary file and cannot replace it there, so nothing was sent.",
+            ));
         };
         parts.headers.remove(header::TRANSFER_ENCODING);
         let body = match encoding {
@@ -340,13 +354,19 @@ impl Handler {
         if kind.contains("event-stream") {
             parts.headers.remove(header::CONTENT_LENGTH);
             let sse = SseRewriter::new(self.state.vault.clone(), redact, session.blocked);
-            return Response::from_parts(parts, Body::from_stream(rewrite(body, Reply::Sse(sse), session)));
+            let body = StreamBody::new(rewrite(body, Reply::Sse(sse), session));
+            return Response::from_parts(parts, Body::from(body));
         }
         let format = wire(&parts.headers);
         if format == Wire::Frames {
+            if body.is_end_stream() {
+                // gRPC reports an error like this. Clients miss it if an empty body follows.
+                return Response::from_parts(parts, body);
+            }
             parts.headers.remove(header::CONTENT_LENGTH);
             let reply = ProtoReply::new(self.state.vault.clone(), redact, session.blocked, service);
-            return Response::from_parts(parts, Body::from_stream(rewrite(body, Reply::Proto(reply), session)));
+            let body = StreamBody::new(rewrite(body, Reply::Proto(reply), session));
+            return Response::from_parts(parts, Body::from(body));
         }
         if format == Wire::Proto {
             let Ok(bytes) = body.collect().await.map(|b| b.to_bytes()) else {
@@ -421,7 +441,7 @@ fn mask_frames(
     host: String,
     service: Service,
     gzip: bool,
-) -> impl Stream<Item = Result<Bytes, hudsucker::Error>> + Send + Sync {
+) -> impl Stream<Item = Result<Piece<Bytes>, hudsucker::Error>> + Send + Sync {
     stream::unfold(Some((body, Frames::default(), state, id, host)), move |open| async move {
         let (mut body, mut frames, state, id, host) = open?;
         loop {
@@ -445,10 +465,13 @@ fn mask_frames(
                 return Some((Err(unreadable(why)), None));
             }
             if !out.is_empty() {
-                return Some((Ok(out.into()), Some((body, frames, state, id, host))));
+                return Some((Ok(Piece::data(out.into())), Some((body, frames, state, id, host))));
             }
             match body.frame().await? {
-                Ok(frame) => frame.into_data().map_or((), |data| frames.push(&data)),
+                Ok(frame) => match frame.into_data() {
+                    Ok(data) => frames.push(&data),
+                    Err(trailers) => return Some((Ok(trailers), None)),
+                },
                 Err(error) => return Some((Err(error), None)),
             }
         }
@@ -495,8 +518,8 @@ impl Reply {
 /// What is left to do for a streamed reply.
 enum Live {
     Open(Box<(Body, Reply, Session)>),
-    /// The upstream broke off; pass that on after the text we still held.
-    Broken(hudsucker::Error),
+    /// The upstream broke off or sent its trailers; pass that on after the text we still held.
+    Last(Result<Piece<Bytes>, hudsucker::Error>),
     Ended,
 }
 
@@ -504,11 +527,11 @@ fn rewrite(
     body: Body,
     reply: Reply,
     session: Session,
-) -> impl Stream<Item = Result<Bytes, hudsucker::Error>> + Send + Sync {
+) -> impl Stream<Item = Result<Piece<Bytes>, hudsucker::Error>> + Send + Sync {
     stream::unfold(Live::Open(Box::new((body, reply, session))), |live| async move {
         let mut open = match live {
             Live::Open(open) => open,
-            Live::Broken(error) => return Some((Err(error), Live::Ended)),
+            Live::Last(last) => return Some((last, Live::Ended)),
             Live::Ended => return None,
         };
         let (body, reply, session) = &mut *open;
@@ -518,16 +541,16 @@ fn rewrite(
                 Err(_) => (reply.finish(), None),
                 Ok(Some(Ok(frame))) => match frame.into_data().map(|d| reply.push(&d)) {
                     Ok(Ok(out)) => (out, None),
-                    Ok(Err(why)) => (reply.finish(), Some(Live::Broken(unreadable(why)))),
-                    Err(_) => (vec![], None),
+                    Ok(Err(why)) => (reply.finish(), Some(Live::Last(Err(unreadable(why))))),
+                    Err(trailers) => (reply.finish(), Some(Live::Last(Ok(trailers)))),
                 },
-                Ok(Some(Err(error))) => (reply.finish(), Some(Live::Broken(error))),
+                Ok(Some(Err(error))) => (reply.finish(), Some(Live::Last(Err(error)))),
                 Ok(None) => (reply.finish(), Some(Live::Ended)),
             };
             session.sync(reply.inner());
             match end {
-                Some(end) => return Some((Ok(out.into()), end)),
-                None if !out.is_empty() => return Some((Ok(out.into()), Live::Open(open))),
+                Some(end) => return Some((Ok(Piece::data(out.into())), end)),
+                None if !out.is_empty() => return Some((Ok(Piece::data(out.into())), Live::Open(open))),
                 None => {}
             }
         }
@@ -558,7 +581,10 @@ impl HttpHandler for Handler {
         if !self.state.is_ai_host(&host) {
             return req.into();
         }
-        if req.headers().contains_key(header::UPGRADE) {
+        if !is_websocket(req.headers()) {
+            // Nothing else can be switched to: the proxy could not read it.
+            req.headers_mut().remove(header::UPGRADE);
+        } else {
             // The relay speaks plain frames, so compression must not be negotiated.
             req.headers_mut().remove(header::SEC_WEBSOCKET_EXTENSIONS);
             return req.into();
@@ -642,8 +668,40 @@ impl WebSocketHandler for Handler {
         };
         let mut rewriter = Rewriter::new(self.state.vault.clone(), self.state.config().redact_secrets, session.blocked);
 
+        // Sound and other binary messages come many times a second: they share one record.
+        let mut binary = None;
+
         while let Some(message) = stream.next().await {
+            let is_binary = matches!(message, Ok(Message::Binary(_)));
+            let pack = |text: String| if is_binary { Message::binary(text) } else { Message::text(text) };
+            let message = match message {
+                Ok(Message::Binary(bytes)) if watched && !outgoing => match std::str::from_utf8(&bytes) {
+                    Ok(text) if proto::is_text(&bytes) => Ok(Message::text(text)),
+                    _ => {
+                        let vault = self.state.vault.clone();
+                        let redact = self.state.config().redact_secrets;
+                        let clean = ProtoReply::new(vault, redact, session.blocked, Service::Other).message(&bytes);
+                        Ok(Message::binary(clean))
+                    }
+                },
+                other => other,
+            };
             let replies = match message {
+                Ok(Message::Binary(bytes)) if watched && outgoing => {
+                    let (sent, id) = self.state.outbound_bytes(("WS", &host, &path), None, binary, &bytes);
+                    if !proto::is_text(&bytes) {
+                        binary = Some(id);
+                    }
+                    let before = self.ws_records.lock().unwrap().insert(client, id);
+                    self.answered(before.filter(|b| *b != id));
+                    match sent {
+                        Some(sent) => vec![Message::binary(sent)],
+                        None => {
+                            let _ = sink.send(Message::Close(None)).await;
+                            return;
+                        }
+                    }
+                }
                 Ok(Message::Text(text)) if watched && outgoing => {
                     let (sent, id) = self.state.outbound("WS", &host, &path, &text);
                     let before = self.ws_records.lock().unwrap().insert(client, id);
@@ -669,7 +727,7 @@ impl WebSocketHandler for Handler {
                         _ => vec![rewriter.whole(&text)],
                     };
                     session.sync(&rewriter);
-                    texts.into_iter().map(Message::text).collect()
+                    texts.into_iter().map(pack).collect()
                 }
                 Ok(Message::Close(frame)) => {
                     let mut last: Vec<_> =

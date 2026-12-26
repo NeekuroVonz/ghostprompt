@@ -212,8 +212,10 @@ A value of `NODE_EXTRA_CA_CERTS` in `~/.zshrc` wins over the one GhostPrompt set
 
 ## Limits you should know
 
-- **Bodies only.** Headers and URLs are not masked, because your API key has to reach the provider. Images, other binary bodies and binary WebSocket messages pass through without masking. Bodies are marked in the list. Protobuf messages from Cursor are masked and restored.
-- **Other formats.** Native gRPC (`application/grpc`) is not inspected. Cursor uploads parts of your code to build its index, and some of that goes to hosts that are not on the list (`repo42.cursor.sh`). Turn codebase indexing off in Cursor if that matters to you.
+- **Bodies only.** Headers and URLs are not masked, because your API key has to reach the provider. Text is masked in JSON, forms, protobuf, gRPC, gzip, UTF-16 and older encodings, also in WebSocket messages.
+- **Files.** A picture, a sound or another binary file goes out as it is and is marked in the list. When a key, an email address or another private value can be read in it, for example in the description of a photo, the whole request is refused, because a replacement would break the file. What a picture shows, and what is inside a compressed file (PDF, Word, Excel, zip), is not checked. Neither is a binary field inside a protobuf message.
+- **Cursor's index.** Cursor uploads parts of your code to build its index, and some of that goes to hosts that are not on the list (`repo42.cursor.sh`). Turn codebase indexing off in Cursor if that matters to you.
+- **Hosts you add.** Replies from every host on the list get the real values back. Add AI services only, never a service that repeats what it receives: a web page could use it to turn ghost tokens into real names.
 - **IPv4 first.** HTTP connections to the cloud prefer IPv4, because a poor IPv6 route stalled ChatGPT in testing. WebSocket connections use the order of the operating system.
 - **Signing in.** Sign-in calls are sent as they are, because the service needs the real email and token. This covers `claude.ai/api/auth/`, `chatgpt.com/api/auth/`, `api.anthropic.com/v1/oauth/token`, `api2.cursor.sh/auth/`, and every OAuth token request (a body with `grant_type`), whatever the service. The traffic list marks them and does not keep their content. If you add another host that signs in some other way, turn the shield off while you sign in there.
 - **Certificate pinning.** When a host refuses the local certificate twice in a row, GhostPrompt lets it through **unmasked** and shows a warning with an **Inspect again** button.
@@ -240,6 +242,7 @@ A value of `NODE_EXTRA_CA_CERTS` in `~/.zshrc` wins over the one GhostPrompt set
 | `src-tauri/src/vault.rs` | Detection rules, token map, mask and restore |
 | `src-tauri/src/sql.rs` | Finds table names in SQL |
 | `src-tauri/src/stream.rs` | SSE and event rewriting, tail buffer for split tokens |
+| `src-tauri/src/body.rs` | Forms, old encodings, packed and binary bodies |
 | `src-tauri/src/guard.rs` | Dangerous tool calls, key leaks, network call reports |
 | `src-tauri/src/proxy.rs` | HTTP, TLS and WebSocket handling, pinning bypass, PAC file |
 | `src-tauri/src/state.rs` | Settings, counters, traffic log |
