@@ -1,0 +1,54 @@
+[package]
+name = "ghostprompt"
+version = "0.1.0"
+description = "Local AI agent firewall and two-way data masking proxy"
+edition = "2024"
+rust-version = "1.92"
+
+[lib]
+name = "ghostprompt_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+tauri = { version = "2.13", features = ["tray-icon"] }
+tauri-plugin-notification = "2.8"
+tauri-plugin-single-instance = "2.5"
+
+# rustls only: `cargo tree -i openssl-sys` and `-i native-tls` must stay empty.
+hudsucker = { version = "0.25", default-features = false, features = ["decoder", "http2", "rcgen-ca", "rustls-client"] }
+# prebuilt-nasm: Windows x64 builds without installing NASM.
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+webpki-root-certs = "1"
+pem = "4"
+
+# What hudsucker already uses to decompress; here it packs masked requests again.
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio", "zlib", "zstd"] }
+flate2 = "1"
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
+regex = "1"
+# arbitrary_precision + preserve_order: a masked JSON body differs only where it was masked.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "time"] }
+tokio-rustls = "0.26"
+tower-service = "0.3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Networking_WinInet", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+.remember/
+*.log
+.DS_Store
+video/build/
+video/silent.mp4
+video/mix.wav

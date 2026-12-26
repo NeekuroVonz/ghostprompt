@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The dashboard window only talks to GhostPrompt's own commands and events",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

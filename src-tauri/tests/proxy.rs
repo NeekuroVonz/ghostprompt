@@ -1,0 +1,350 @@
+//! Drives the real proxy over real sockets. No test needs the internet or changes the system.
+
+use ghostprompt_lib::{
+    ca::{self, Ca},
+    mock, proxy,
+    state::{Config, DEMO_HOST, Shared},
+};
+use hudsucker::{
+    futures::{SinkExt, StreamExt},
+    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
+    tokio_tungstenite::{accept_async, client_async, tungstenite::Message},
+};
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+struct Rig {
+    state: Arc<Shared>,
+    proxy: SocketAddr,
+    ca_der: Vec<u8>,
+    dir: PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A running proxy that treats 127.0.0.1 as an AI host.
+async fn rig(shield: bool) -> Rig {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("ghostprompt-{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    let state = Shared::new(dir.clone());
+    let config = Config { domains: vec!["127.0.0.1".into()], ..Config::default() };
+    state.save_config(config).unwrap();
+    state.shield.store(shield, Relaxed);
+    let ca = Ca::load_or_create(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let ca_der = ca::der(&ca.cert_pem);
+    let served = state.clone();
+    tokio::spawn(async move { proxy::serve(served, listener, &ca).await });
+    Rig { state, proxy, ca_der, dir }
+}
+
+/// An HTTP server that answers once with `reply` and reports the request it saw.
+async fn upstream(reply: String) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let request = read_message(&mut tcp).await;
+        let head =
+            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", reply.len());
+        tcp.write_all((head + &reply).as_bytes()).await.unwrap();
+        request
+    });
+    (addr, seen)
+}
+
+/// Reads one HTTP message with a content-length body.
+async fn read_message(tcp: &mut TcpStream) -> String {
+    let mut bytes = vec![];
+    loop {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        let mut chunk = [0; 4096];
+        let n = tcp.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed early: {text}");
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn send(proxy: SocketAddr, head: &str, body: &[u8]) -> String {
+    let mut tcp = TcpStream::connect(proxy).await.unwrap();
+    tcp.write_all(format!("{head}content-length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+    tcp.write_all(body).await.unwrap();
+    read_message(&mut tcp).await
+}
+
+async fn connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
+    let mut tcp = TcpStream::connect(proxy).await.unwrap();
+    tcp.write_all(format!("CONNECT {target} HTTP/1.1\r\nhost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_message(&mut tcp).await.starts_with("HTTP/1.1 200"));
+    tcp
+}
+
+const REAL: [&str; 6] = [
+    "demo_shipping_orders",
+    "demo_vip_customers",
+    "db-prod.demo-internal.example",
+    "10.24.8.15",
+    "mai.tran@harborline.example",
+    "0912345678",
+];
+const KEY: &str = "sk-live-FakeSampleKey0000000001";
+
+fn snapshot(rig: &Rig) -> Value {
+    serde_json::to_value(rig.state.snapshot()).unwrap()
+}
+
+/// The text an Anthropic SDK would assemble from the reply.
+fn assembled(sse: &str, field: &str) -> String {
+    sse.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok())
+        .filter_map(|j| Some(j["delta"][field].as_str()?.to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo_masks_restores_and_blocks_over_tls() {
+    let rig = rig(true).await;
+    let reply = mock::run_demo(rig.proxy, rig.ca_der.clone()).await.unwrap();
+    let snap = snapshot(&rig);
+    let record = rig.state.record(snap["records"][0]["id"].as_u64().unwrap()).unwrap();
+
+    let text = assembled(&reply, "text");
+    for value in REAL {
+        assert!(text.contains(value), "{value} was not restored");
+        assert!(!record.masked_snippet.contains(value), "{value} left the machine");
+        assert!(!record.inbound_raw.contains(value), "the mock LLM saw {value}");
+    }
+    assert!(!record.inbound_raw.contains(KEY) && !text.contains(KEY));
+    assert!(text.contains("__GHOST_KEY_01__"), "one-way redact is on by default");
+    assert!(!reply.contains("evil"), "the injected command reached the agent");
+    let args: Value = serde_json::from_str(&assembled(&reply, "partial_json")).unwrap();
+    assert!(args["command"].as_str().unwrap().contains("Blocked dangerous command"));
+
+    assert_eq!(record.host, DEMO_HOST);
+    assert_eq!(snap["secretsShielded"], 7);
+    assert_eq!(snap["injectionsBlocked"], 1);
+    assert_eq!(snap["leakedBytes"], 0);
+    assert_eq!(snap["alerts"][0]["blocked"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shield_off_forwards_unchanged_and_counts_the_leak() {
+    let rig = rig(false).await;
+    let reply = mock::run_demo(rig.proxy, rig.ca_der.clone()).await.unwrap();
+    assert!(assembled(&reply, "text").contains(KEY));
+    assert!(assembled(&reply, "partial_json").contains("@.env"), "only the shield blocks");
+    let snap = snapshot(&rig);
+    let bytes: usize = REAL.iter().chain([&KEY]).map(|v| v.len()).sum();
+    assert_eq!(snap["leakedBytes"], bytes);
+    assert_eq!((&snap["injectionsDetected"], &snap["injectionsBlocked"]), (&json!(1), &json!(0)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compressed_request_is_masked_and_json_reply_restored() {
+    // gzip of {"prompt":"ship to 10.9.8.7"}
+    const GZIP: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 42, 40, 202, 207, 45, 40, 81, 178, 82, 42, 206, 200, 44, 80, 40,
+        201, 87, 48, 52, 208, 179, 212, 179, 208, 51, 87, 170, 5, 0, 228, 213, 96, 146, 29, 0, 0, 0,
+    ];
+    let rig = rig(true).await;
+    let (addr, seen) = upstream(r#"{"n":1.0,"reply":"ok 192.0.2.1"}"#.into()).await;
+    let head = format!("POST http://{addr}/v1 HTTP/1.1\r\nhost: {addr}\r\ncontent-encoding: gzip\r\n");
+    let reply = send(rig.proxy, &head, GZIP).await;
+    assert!(reply.ends_with(r#"{"n":1.0,"reply":"ok 10.9.8.7"}"#), "{reply}");
+    let seen = seen.await.unwrap();
+    assert!(seen.ends_with(r#"{"prompt":"ship to 192.0.2.1"}"#), "{seen}");
+    assert!(!seen.to_lowercase().contains("content-encoding"));
+}
+
+/// Sent plain, large bodies of a busy app blocked its other requests for seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_compressed_request_stays_compressed() {
+    use std::io::Read;
+    let rig = rig(true).await;
+    let (addr, seen) = upstream("{}".into()).await;
+    let text = format!(r#"{{"prompt":"{}ship to 10.9.8.7"}}"#, "same words again ".repeat(20_000));
+    let mut gzip = vec![];
+    flate2::read::GzEncoder::new(text.as_bytes(), flate2::Compression::fast()).read_to_end(&mut gzip).unwrap();
+    let head = format!("POST http://{addr}/v1 HTTP/1.1\r\nhost: {addr}\r\ncontent-encoding: gzip\r\n");
+    send(rig.proxy, &head, &gzip).await;
+    let seen = seen.await.unwrap().to_lowercase();
+    assert!(seen.contains("content-encoding: gzip"), "{}", &seen[..300]);
+    let length = seen.split("content-length: ").nth(1).unwrap().lines().next().unwrap().parse::<usize>().unwrap();
+    assert!(length < 10_000, "{length} bytes sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undecodable_request_is_refused_not_leaked() {
+    let rig = rig(true).await;
+    let head = "POST http://127.0.0.1:1/v1 HTTP/1.1\r\nhost: x\r\ncontent-encoding: mystery\r\n";
+    assert!(send(rig.proxy, head, b"10.9.8.7").await.starts_with("HTTP/1.1 415"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_hosts_are_not_touched() {
+    let rig = rig(true).await;
+    let (addr, seen) = upstream("{}".into()).await;
+    let head = format!("POST http://localhost:{}/v1 HTTP/1.1\r\nhost: localhost\r\n", addr.port());
+    send(rig.proxy, &head, b"10.9.8.7").await;
+    assert!(seen.await.unwrap().ends_with("10.9.8.7"));
+    assert_eq!(snapshot(&rig)["requestsInspected"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pac_file_is_served() {
+    let rig = rig(true).await;
+    let mut tcp = TcpStream::connect(rig.proxy).await.unwrap();
+    tcp.write_all(b"GET /proxy.pac?v=1 HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let pac = read_message(&mut tcp).await;
+    assert!(pac.contains("application/x-ns-proxy-autoconfig") && pac.contains("FindProxyForURL"), "{pac}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_host_is_tunnelled_after_two_refusals() {
+    let rig = rig(true).await;
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = echo.local_addr().unwrap();
+    let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty()) // trusts nothing, like a pinned client
+        .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    for _ in 0..2 {
+        assert!(!rig.state.is_bypassed("127.0.0.1"));
+        let tcp = connect(rig.proxy, addr).await;
+        tls.connect(ServerName::try_from("127.0.0.1").unwrap(), tcp).await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(snapshot(&rig)["bypassed"], json!(["127.0.0.1"]));
+
+    let mut tcp = connect(rig.proxy, addr).await;
+    tcp.write_all(b"\x16\x03\x01raw").await.unwrap();
+    let (mut server, _) = echo.accept().await.unwrap();
+    let mut bytes = [0; 6];
+    server.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"\x16\x03\x01raw", "the original bytes reach the real server");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_messages_are_masked_and_restored() {
+    let rig = rig(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+        let got = ws.next().await.unwrap().unwrap().into_text().unwrap().to_string();
+        for part in ["at 192.0", ".2.1"] {
+            let event = json!({"type": "response.output_text.delta", "item_id": "m", "delta": part});
+            ws.send(Message::text(event.to_string())).await.unwrap();
+        }
+        ws.close(None).await.unwrap();
+        got
+    });
+    let tcp = connect(rig.proxy, addr).await;
+    let (mut ws, _) = client_async(format!("ws://{addr}/v1/responses"), tcp).await.unwrap();
+    ws.send(Message::text(r#"{"input":"ping 10.9.8.7"}"#)).await.unwrap();
+    let mut text = String::new();
+    while let Some(Ok(Message::Text(message))) = ws.next().await {
+        text += serde_json::from_str::<Value>(&message).unwrap()["delta"].as_str().unwrap();
+    }
+    assert_eq!(text, "at 10.9.8.7");
+    assert_eq!(server.await.unwrap(), r#"{"input":"ping 192.0.2.1"}"#);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_the_client_abandons_does_not_wait_forever() {
+    let rig = rig(true).await;
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let mut tcp = TcpStream::connect(rig.proxy).await.unwrap();
+    let request = format!("POST http://{addr}/v1 HTTP/1.1\r\nhost: {addr}\r\ncontent-length: 2\r\n\r\n{{}}");
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let _held = silent.accept().await.unwrap();
+    assert_eq!(snapshot(&rig)["records"][0]["phase"], "waiting");
+    drop(tcp);
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if snapshot(&rig)["records"][0]["phase"] == "failed" {
+            return;
+        }
+    }
+    panic!("still {}", snapshot(&rig)["records"][0]["phase"]);
+}
+
+/// One Connect frame that holds `text` in field 1 of a protobuf message.
+fn frame(text: &str) -> Vec<u8> {
+    let message = [&[0x0a, text.len() as u8], text.as_bytes()].concat();
+    [&[0][..], &(message.len() as u32).to_be_bytes(), &message].concat()
+}
+
+/// Reads until `needle` arrives, so a message that is held back fails the test by timeout.
+async fn read_until(tcp: &mut TcpStream, needle: &str) -> String {
+    let mut bytes = vec![];
+    let wait = async {
+        while !String::from_utf8_lossy(&bytes).contains(needle) {
+            let mut chunk = [0; 4096];
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "closed early: {}", String::from_utf8_lossy(&bytes));
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap_or_else(|_| panic!("{needle} did not arrive"));
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_two_way_protobuf_stream_is_masked_message_by_message() {
+    let rig = rig(true).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut client = TcpStream::connect(rig.proxy).await.unwrap();
+    let kind = "content-type: application/connect+proto\r\ntransfer-encoding: chunked\r\n\r\n";
+    let chunk = |data: &[u8]| [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat();
+    client.write_all(format!("POST http://{addr}/x HTTP/1.1\r\nhost: {addr}\r\n{kind}").as_bytes()).await.unwrap();
+    client.write_all(&chunk(&frame(&format!("key {KEY} mail mai.tran@harborline.example")))).await.unwrap();
+
+    let (mut upstream, _) = server.accept().await.unwrap();
+    let seen = read_until(&mut upstream, "ghost.local").await;
+    assert!(seen.contains("__GHOST_KEY_01__") && !seen.contains(KEY) && !seen.contains("mai.tran"), "{seen}");
+    // The service answers while the request is still open, and splits the token.
+    upstream.write_all(format!("HTTP/1.1 200 OK\r\n{kind}").as_bytes()).await.unwrap();
+    upstream.write_all(&chunk(&frame("got user_01@gh"))).await.unwrap();
+    upstream.write_all(&chunk(&frame("ost.local thanks"))).await.unwrap();
+    let reply = read_until(&mut client, "thanks").await;
+    assert!(reply.contains("mai.tran@harborline.example") && !reply.contains("ost.local"), "{reply}");
+
+    client.write_all(&chunk(&frame("ship to 10.9.8.7"))).await.unwrap();
+    assert!(!read_until(&mut upstream, "192.0.2.1").await.contains("10.9.8.7"));
+    // A message that cannot be read ends the request instead of going out unmasked.
+    client.write_all(&chunk(&[1, 0, 0, 0, 3, b'r', b'a', b'w'])).await.unwrap();
+    let mut rest = vec![];
+    let _ = tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut rest)).await.expect("still open");
+    assert!(!String::from_utf8_lossy(&rest).contains("raw"));
+}

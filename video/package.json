@@ -1,0 +1,12 @@
+{
+  "name": "ghostprompt-film",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build --config vite.config.ts",
+    "film": "npm run build && node render.mjs film silent.mp4"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

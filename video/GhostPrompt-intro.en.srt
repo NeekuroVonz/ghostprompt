@@ -1,0 +1,75 @@
+1
+00:00:00,600 --> 00:00:03,439
+Every prompt you send carries more than a question.
+
+2
+00:00:04,000 --> 00:00:05,292
+Customer tables.
+
+3
+00:00:05,500 --> 00:00:06,767
+Internal hosts.
+
+4
+00:00:07,000 --> 00:00:08,300
+A live billing key.
+
+5
+00:00:08,900 --> 00:00:11,167
+And it all lands in someone else's cloud.
+
+6
+00:00:13,600 --> 00:00:17,258
+GhostPrompt is a local firewall for your AI tools.
+
+7
+00:00:18,200 --> 00:00:21,626
+It runs on your own machine, between your agent and the cloud.
+
+8
+00:00:23,000 --> 00:00:24,544
+Real values go in.
+
+9
+00:00:25,000 --> 00:00:26,549
+Ghost tokens come out.
+
+10
+00:00:30,300 --> 00:00:34,686
+The model still gets a query it can work with. It never sees the real names.
+
+11
+00:00:36,300 --> 00:00:40,174
+On the way back, those names are restored before your agent reads them.
+
+12
+00:00:42,400 --> 00:00:48,071
+Keys stay masked in the chat. But when your agent saves a file, the file gets the real one.
+
+13
+00:00:50,200 --> 00:00:53,739
+And if a poisoned page tells your agent to steal your secrets?
+
+14
+00:00:54,500 --> 00:00:55,981
+Blocked, before it runs.
+
+15
+00:00:58,200 --> 00:01:02,701
+Passwords, keys, tables, hosts, emails. All masked automatically.
+
+16
+00:01:03,600 --> 00:01:07,056
+The vault lives in memory only. Quit the app, and it's gone.
+
+17
+00:01:08,350 --> 00:01:12,264
+Tested with ChatGPT, Claude, Cursor, and Antigravity.
+
+18
+00:01:12,700 --> 00:01:15,045
+The real values never reached the cloud.
+
+19
+00:01:17,400 --> 00:01:20,995
+GhostPrompt. Keep the AI. Keep your data to yourself.
