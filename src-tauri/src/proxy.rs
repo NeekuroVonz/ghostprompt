@@ -2,11 +2,13 @@
 //! the port is tunnelled or forwarded untouched.
 
 use crate::{
+    body,
     ca::Ca,
     mock,
     proto::{self, Frame, Frames, ProtoReply, Service},
     state::{DEMO_HOST, Phase, Shared, snippet},
     stream::{Rewriter, SseRewriter},
+    upload,
     vault::Held,
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
@@ -126,12 +128,18 @@ pub struct Handler {
     ws_records: Arc<Mutex<HashMap<SocketAddr, u64>>>,
 }
 
+/// Goes with a request from `outbound` to its `Exchange`.
+#[derive(Clone)]
+struct Announced(usize);
+
 #[derive(Clone)]
 struct Exchange {
     host: String,
     /// None for requests without a body, which are not listed.
     record: Option<u64>,
     service: Service,
+    /// The size that this request announced for a file.
+    announced: Option<usize>,
     _open: Arc<Unanswered>,
 }
 
@@ -291,20 +299,36 @@ impl Handler {
             return Ok((Request::from_parts(parts, Body::empty()), None));
         }
         let (method, path) = (parts.method.as_str(), parts.uri.path());
+        let roomy = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| path == upload::ANNOUNCED_AT && self.state.is_ai_host(upload::SENT_TO))
+            .and_then(upload::announce);
+        let bytes = match roomy {
+            Some((body, size)) => {
+                parts.extensions.insert(Announced(size));
+                body.into()
+            }
+            None => bytes,
+        };
+        let expected = self.state.upload_size(&format!("{host}{path}"));
         let (body, id) = match std::str::from_utf8(&bytes) {
             _ if kind == Wire::Proto && proto::is_message(&bytes) => {
                 let id = self.state.add_record(self.state.blank(method, host, path));
                 (self.state.outbound_proto(id, host, Service::of(path), &bytes), id)
             }
-            Ok(text) => {
+            Ok(text) if boundary(&parts.headers).is_none() && !body::is_file(&bytes) => {
                 let (sent, id) = self.state.outbound(method, host, path, text);
-                (Some(sent.into()), id)
+                (sent.map(String::into_bytes), id)
             }
-            Err(_) => {
-                self.state.outbound_bytes((method, host, path), boundary(&parts.headers).as_deref(), None, &bytes)
-            }
+            _ => self.state.outbound_bytes((method, host, path), boundary(&parts.headers).as_deref(), None, &bytes),
         };
-        let Some(body) = body.map(Bytes::from) else {
+        let body = body.map(|mut body| {
+            if let Some(size) = expected {
+                upload::fill(&mut body, size);
+            }
+            Bytes::from(body)
+        });
+        let Some(body) = body else {
             return Err(refuse(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "A file in this request shows private data that cannot be replaced there, or GhostPrompt could not unpack it, so nothing was sent.",
@@ -351,7 +375,7 @@ impl Handler {
             .to_ascii_lowercase();
         let status = parts.status.as_u16();
         let Exchange { host, record, service, .. } = &exchange;
-        let (host, record, service) = (host.clone(), *record, *service);
+        let (host, record, service, announced) = (host.clone(), *record, *service, exchange.announced);
         self.state.update(record, |r| {
             r.status = status;
             r.phase = Phase::Streaming;
@@ -403,6 +427,9 @@ impl Handler {
         if service == Service::Rpc {
             self.state.note_issued(&session.host, &text);
         }
+        if let (Some(size), Some(address)) = (announced, upload::address(&text)) {
+            self.state.expect_upload(address, size);
+        }
         let mut rewriter = Rewriter::new(self.state.vault.clone(), redact, session.blocked);
         let clean = rewriter.whole(&text);
         rewriter.raw = snippet(&text);
@@ -436,7 +463,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.state.update(self.record, |r| r.phase = Phase::Done);
+        self.state.update(self.record, |r| {
+            // The rest of the request may have been refused while the reply was arriving.
+            if r.phase != Phase::Failed {
+                r.phase = Phase::Done;
+            }
+        });
     }
 }
 
@@ -461,7 +493,7 @@ fn mask_frames(
                     Ok(Some(Frame { flags, data })) => match state.outbound_proto(id, &host, service, &data) {
                         Some(data) if gzip => Frame { flags, data }.packed().write(&mut out),
                         Some(data) => Frame { flags, data }.write(&mut out),
-                        None => break Some("a message is not protobuf"),
+                        None => break Some("a message is not protobuf, or a file in it shows private data"),
                     },
                     Ok(None) => break None,
                     Err(why) => break Some(why),
@@ -469,7 +501,10 @@ fn mask_frames(
             };
             if let Some(why) = broken {
                 let note = format!("GhostPrompt could not read this request ({why}), so it was not sent.");
-                state.update(Some(id), |r| r.note = Some(note));
+                state.update(Some(id), |r| {
+                    r.phase = Phase::Failed;
+                    r.note.get_or_insert(note);
+                });
                 return Some((Err(unreadable(why)), None));
             }
             if !out.is_empty() {
@@ -610,7 +645,8 @@ impl HttpHandler for Handler {
             }
         }
         let open = Arc::new(Unanswered { state: self.state.clone(), record });
-        self.exchange = Some(Exchange { host, record, service, _open: open });
+        let announced = req.extensions().get().map(|Announced(size)| *size);
+        self.exchange = Some(Exchange { host, record, service, announced, _open: open });
         req.into()
     }
 
@@ -714,7 +750,13 @@ impl WebSocketHandler for Handler {
                     let (sent, id) = self.state.outbound("WS", &host, &path, &text);
                     let before = self.ws_records.lock().held().insert(client, id);
                     self.answered(before);
-                    vec![Message::text(sent)]
+                    match sent {
+                        Some(sent) => vec![Message::text(sent)],
+                        None => {
+                            let _ = sink.send(Message::Close(None)).await;
+                            return;
+                        }
+                    }
                 }
                 Ok(Message::Text(text)) if watched => {
                     let record = self.ws_records.lock().held().get(&client).copied();

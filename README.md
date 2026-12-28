@@ -53,7 +53,7 @@ The demo client opens a real CONNECT tunnel and TLS session through the proxy. O
 
 ## Tested apps
 
-Tested on macOS on 26 December 2026. Each app got one message with four made-up values: a key, a host, a table name and an email address. The request was then searched for the real values.
+Tested on macOS on 26 and 28 December 2026. Each app got one message with four made-up values: a key, a host, a table name and an email address. The request was then searched for the real values.
 
 | App | Model | Masked | Real values sent | Answer restored | Leaking `curl` blocked |
 | --- | --- | --- | --- | --- | --- |
@@ -65,6 +65,19 @@ Tested on macOS on 26 December 2026. Each app got one message with four made-up 
 | Antigravity `agy` (command line) | App default | 4 of 4 | 0 | Yes | Yes |
 
 A key stays a ghost token in the chat text. That is the one-way redact setting.
+
+Attached files were tested with the same four values in a text file, and with a picture that has an email address in its description:
+
+| App | Text file | Clean picture | Picture with an email address |
+| --- | --- | --- | --- |
+| ChatGPT desktop | 4 of 4 masked, answer restored | Passed | Refused, ChatGPT shows the reason |
+| Claude desktop | 4 of 4 masked, answer restored | Not tested | Refused, Claude shows “Upload refused” |
+| Codex | 4 of 4 masked, answer restored (read by a command) | Passed | Refused, Codex shows the reason |
+| Cursor (agent) | 4 of 4 masked, answer restored (a file in the project) | Passed | Refused, Cursor only shows “Reconnecting…” |
+| Antigravity desktop | 4 of 4 masked, answer restored | Passed | Refused, Antigravity only shows a general error |
+| Antigravity `agy` | 4 of 4 masked, answer restored | Passed | Refused, `agy` shows the reason |
+
+PDF files from Chrome and macOS and a Word file were tested with the reader itself, not in an app.
 
 Claude Code connects through GhostPrompt, but no signed-in chat was tested with it. Not tested: Gemini CLI, AI sites in a browser, and the real versions of these apps on Windows: there, the warning and the open button were tested with a stand-in for Antigravity and with Paint, which is a Store app like ChatGPT and Claude. Local models such as Ollama do not go through GhostPrompt, because their prompts never leave the machine. On one try, chatgpt.com in a browser showed a “Verify you are human” page; it is not known whether GhostPrompt caused it.
 
@@ -213,12 +226,12 @@ A value of `NODE_EXTRA_CA_CERTS` in `~/.zshrc` wins over the one GhostPrompt set
 ## Limits you should know
 
 - **Bodies only.** Headers and URLs are not masked, because your API key has to reach the provider. Text is masked in JSON, forms, protobuf, gRPC, gzip, UTF-16 and older encodings, also in WebSocket messages.
-- **Files.** A picture, a sound or another binary file goes out as it is and is marked in the list. When a key, an email address or another private value can be read in it, for example in the description of a photo, the whole request is refused, because a replacement would break the file. So is a gzip file that is damaged, packed twice or too large to unpack. Texts under 16 characters in a binary file are not noticed. What a picture shows, and what is inside a compressed file (PDF, Word, Excel, zip), is not checked. Neither is a binary field inside a protobuf message.
-- **Cursor's index.** Cursor uploads parts of your code to build its index, and some of that goes to hosts that are not on the list (`repo42.cursor.sh`). Turn codebase indexing off in Cursor if that matters to you.
+- **Files.** A text file is masked like a prompt, also when an app sends it as base64. ChatGPT needs the size before it gets the file, so a masked file there ends with empty lines. PDF, Word, Excel, PowerPoint, zip and gzip files, pictures and other binary files are searched, but not changed. When a key, an email address or another private value is found in one, for example in the description of a photo, the whole request is refused, because a replacement would break the file. So is a file that has a password, is damaged, is packed more than four times or is too large to unpack. Otherwise it goes out as it is and is marked in the list. What a picture shows is not checked, and neither is a scanned page in a PDF. Texts under 16 characters in a binary file are not noticed. GhostPrompt then shows a notification with the reason, because some apps only show a general error.
+- **Cursor's index.** The hosts that get parts of your code for its index and its Tab suggestions are on the list. Names in them are masked, so a search in the index may miss a real name. No index was uploaded during the tests.
 - **Old chats.** Values live in memory only. After you quit GhostPrompt or clear the vault, ghost tokens in earlier chats stay tokens. New tokens start at a random number, so an old one almost never gets the value of another.
 - **Hosts you add.** Replies from every host on the list get the real values back. Add AI services only, never a service that repeats what it receives: a web page could use it to turn ghost tokens into real names.
 - **IPv4 first.** HTTP connections to the cloud prefer IPv4, because a poor IPv6 route stalled ChatGPT in testing. WebSocket connections use the order of the operating system.
-- **Signing in.** Sign-in calls are sent as they are, because the service needs the real email and token. This covers `claude.ai/api/auth/`, `chatgpt.com/api/auth/`, `api.anthropic.com/v1/oauth/token`, `api2.cursor.sh/auth/`, and every OAuth token request (a body with `grant_type`), whatever the service. The traffic list marks them and does not keep their content. If you add another host that signs in some other way, turn the shield off while you sign in there.
+- **Signing in.** Sign-in calls are sent as they are, because the service needs the real email and token. This covers `claude.ai/api/auth/`, `chatgpt.com/api/auth/`, `api.anthropic.com/v1/oauth/token`, `api2.cursor.sh/auth/`, and every OAuth token request (a body with `grant_type` and no words or lists), whatever the service. The traffic list marks them and does not keep their content. If you add another host that signs in some other way, turn the shield off while you sign in there.
 - **Certificate pinning.** When an app refuses the local certificate twice in a row, its host stays **blocked** and GhostPrompt asks you. **Let through unmasked** opens that host for every app, until you press **Mask again**, install or uninstall the CA, or quit. **Keep blocked** hides the question; you find it again under **Rules and hosts**.
 - **Internal errors.** An error in GhostPrompt stops that connection only, and the shield stays on. GhostPrompt cannot block anything when its proxy stops or the whole app goes down: AI apps then connect directly, **unmasked**, as when you quit. If only the proxy stops, a notification tells you.
 - **Rules are patterns.** They catch known formats, table names in SQL and your keywords. They do not understand meaning: a table name built at run time, or a password in the middle of a sentence, gets through unless you add it as a keyword. ORM class names, such as `ShipOrder`, are not masked. A common table name such as `users` is masked inside SQL only. The model's signed thinking keeps its ghost tokens, because the service refuses a changed copy. The command guard can be evaded by a determined attacker. It reads the text of a command, it does not run it: an address that is built at run time, for example inside a script, can stay hidden.
@@ -245,6 +258,8 @@ A value of `NODE_EXTRA_CA_CERTS` in `~/.zshrc` wins over the one GhostPrompt set
 | `src-tauri/src/sql.rs` | Finds table names in SQL |
 | `src-tauri/src/stream.rs` | SSE and event rewriting, tail buffer for split tokens |
 | `src-tauri/src/body.rs` | Forms, old encodings, packed and binary bodies |
+| `src-tauri/src/pdf.rs` | The words in a PDF |
+| `src-tauri/src/upload.rs` | The announced size of a file in ChatGPT |
 | `src-tauri/src/guard.rs` | Dangerous tool calls, key leaks, network call reports |
 | `src-tauri/src/proxy.rs` | HTTP, TLS and WebSocket handling, certificate refusals, PAC file |
 | `src-tauri/src/state.rs` | Settings, counters, traffic log |

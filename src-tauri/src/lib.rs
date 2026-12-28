@@ -4,12 +4,14 @@ pub mod body;
 pub mod ca;
 pub mod guard;
 pub mod mock;
+pub mod pdf;
 pub mod proto;
 pub mod proxy;
 pub mod sql;
 pub mod state;
 pub mod stream;
 pub mod system;
+pub mod upload;
 pub mod vault;
 
 use ca::Ca;

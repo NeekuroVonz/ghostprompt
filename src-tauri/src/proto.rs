@@ -2,6 +2,7 @@
 //! is rewritten in place, and everything else is copied byte for byte.
 
 use crate::{
+    body,
     guard::{Guard, blocked as stand_in_for},
     stream::{Rewriter, push_capped},
     vault::Vault,
@@ -15,9 +16,11 @@ use std::{
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 48;
 
-/// Gets the field numbers that lead to a text, and the text. Returns the new text and how many
-/// values changed in it.
-pub type Edit<'a> = dyn FnMut(&[u32], &str) -> (String, usize) + 'a;
+/// The values that changed, each with what replaced it. A value with itself must stay as it is.
+/// Empty ones only count: a restored reply does not say which values it got.
+pub type Changes = Vec<(String, String)>;
+/// Gets the field numbers that lead to a text, and the text. Returns the new text and what changed.
+pub type Edit<'a> = dyn FnMut(&[u32], &str) -> (String, Changes) + 'a;
 /// Rewrites every text of a message or body. None if it cannot.
 pub type Walk<'a> = dyn Fn(&[u8], &mut Edit) -> Option<Vec<u8>> + 'a;
 
@@ -90,45 +93,114 @@ pub fn is_message(data: &[u8]) -> bool {
     fields(data).is_some_and(|f| !f.is_empty())
 }
 
-/// Returns the message with its texts rewritten and the number of changes, or None if `message`
-/// is not protobuf. Fields that are `known` to hold text are never read as messages.
+pub fn has(bytes: &[u8], value: &[u8]) -> bool {
+    !value.is_empty() && bytes.windows(value.len()).any(|w| w == value)
+}
+
+pub fn is_changed(changes: &Changes) -> bool {
+    changes.iter().any(|(old, new)| old != new || old.is_empty())
+}
+
+/// Some texts are also valid messages by chance and the other way round. A false field boundary can
+/// cut a value or complete one, so the result must hold none of the values that either reading found.
+/// `bytes` turns a value into the bytes it has in `data`.
+pub fn pick(
+    data: &[u8],
+    message: (Vec<u8>, Changes),
+    text: (String, Changes),
+    bytes: &dyn Fn(&str) -> Vec<u8>,
+) -> (Vec<u8>, Changes) {
+    let settled = |(value, _): &(String, String)| {
+        let value = bytes(value);
+        let stays = |(old, new): &(String, String)| old == new && has(&bytes(old), &value);
+        has(data, &value) && (!has(&message.0, &value) || message.1.iter().any(stays))
+    };
+    let unnamed = text.1.iter().all(|(value, _)| value.is_empty()) && text.1.len() <= message.1.len();
+    if unnamed || text.1.iter().all(settled) {
+        return message;
+    }
+    let (mut text, mut changes) = text;
+    for (old, new) in message.1.into_iter().filter(|(old, new)| old != new && !old.is_empty()) {
+        text = text.replace(&old, &new);
+        changes.push((old, new));
+    }
+    (bytes(&text), changes)
+}
+
+/// Why a message was not rewritten.
+enum Unread {
+    NotProtobuf,
+    /// A binary field shows a value that cannot be replaced there.
+    Exposed,
+}
+
+/// Returns the message with its texts rewritten and the changes. Fields that are `known` to hold
+/// text are never read as messages. `binary` says whether binary fields are checked as well.
 fn walk(
     message: &[u8],
     path: &mut Vec<u32>,
     known: &dyn Fn(&[u32]) -> bool,
+    binary: bool,
     edit: &mut Edit,
-) -> Option<(Vec<u8>, usize)> {
-    let (mut out, mut changes) = (Vec::with_capacity(message.len()), 0);
-    for field in fields(message)? {
+) -> Result<(Vec<u8>, Changes), Unread> {
+    let (mut out, mut changes) = (Vec::with_capacity(message.len()), vec![]);
+    for field in fields(message).ok_or(Unread::NotProtobuf)? {
+        let Some(data) = field.data.filter(|d| !d.is_empty()) else {
+            out.extend_from_slice(field.raw);
+            continue;
+        };
         path.push(field.number);
-        let new = field.data.filter(|d| !d.is_empty()).and_then(|data| {
-            let nested = (path.len() < MAX_DEPTH && !known(path)).then(|| walk(data, path, known, edit)).flatten();
-            // Terminal colors and other control characters: common in a text, but also in a message.
-            let text = as_text(data).or_else(|| std::str::from_utf8(data).ok().filter(|_| nested.is_none()));
-            let text = text.map(|t| edit(path, t)).map(|(t, n)| (t.into_bytes(), n));
-            // Some texts are also valid messages by chance and the other way round. The reading
-            // that finds more is right: a value cut by a false field boundary is not found.
-            match (nested, text) {
-                (Some(n), Some(t)) => Some(if t.1 > n.1 { t } else { n }),
-                (n, t) => n.or(t),
+        let nested = if path.len() < MAX_DEPTH && !known(path) {
+            match walk(data, path, known, binary, edit) {
+                Ok(new) => Some(new),
+                Err(Unread::NotProtobuf) => None,
+                Err(exposed) => return Err(exposed),
             }
-            .filter(|(_, n)| *n > 0)
-        });
+        } else {
+            None
+        };
+        // Terminal colors and other control characters: common in a text, but also in a message.
+        let text = as_text(data).or_else(|| std::str::from_utf8(data).ok().filter(|_| nested.is_none()));
+        let text = text.map(|t| edit(path, t));
+        let new = match (nested, text) {
+            (Some(message), Some(text)) => Some(pick(data, message, text, &|t| t.into())),
+            (Some(message), None) => Some(message),
+            (None, Some((text, changes))) => Some((text.into_bytes(), changes)),
+            (None, None) if binary => {
+                let mut changes = vec![];
+                let new = body::edit(data, None, &mut |_, text| {
+                    let (text, found) = edit(path, text);
+                    changes.extend(found.iter().cloned());
+                    (text, found)
+                });
+                Some((new.ok_or(Unread::Exposed)?, changes))
+            }
+            (None, None) => None,
+        };
         path.pop();
         match new {
-            Some((data, n)) => {
-                put_field(&mut out, field.number, &data);
-                changes += n;
+            Some((data, found)) => {
+                if is_changed(&found) {
+                    put_field(&mut out, field.number, &data);
+                } else {
+                    out.extend_from_slice(field.raw);
+                }
+                changes.extend(found);
             }
             None => out.extend_from_slice(field.raw),
         }
     }
-    Some((out, changes))
+    Ok((out, changes))
 }
 
 /// Rewrites every text of a message. None if it is not protobuf.
 pub fn edit(message: &[u8], f: &mut Edit) -> Option<Vec<u8>> {
-    walk(message, &mut vec![], &|_| false, f).map(|(out, _)| out)
+    walk(message, &mut vec![], &|_| false, false, f).ok().map(|(out, _)| out)
+}
+
+/// The same with the texts in binary fields. None also if one of them cannot be replaced.
+pub fn edit_all(message: &[u8], f: &mut Edit) -> Option<Vec<u8>> {
+    walk(message, &mut vec![], &|_| false, true, f).ok().map(|(out, _)| out)
 }
 
 /// Every text of a message with its path, in order.
@@ -476,11 +548,11 @@ impl ProtoReply {
         let earlier = &self.inner.findings;
         let mut found = vec![];
         let known = |path: &[u32]| matches!(usage(service, path), Use::Args | Use::Command | Use::Url);
-        let out = walk(&message, &mut vec![], &known, &mut |path, text| {
+        let out = walk(&message, &mut vec![], &known, false, &mut |path, text| {
             let kind = usage(service, path);
             let mut check = |text: &str, block: bool| Guard { vault, block, found: &mut found }.args(text);
             let checked = match kind {
-                Use::Signed => return (text.into(), 0),
+                Use::Signed => return (text.into(), vec![]),
                 Use::Args if !whole && block => String::new(),
                 Use::Args if whole => check(text, block),
                 Use::Command => check(text, block),
@@ -499,8 +571,8 @@ impl ProtoReply {
             };
             let redact = redact && matches!(kind, Use::Answer | Use::Other);
             let clean = vault.unmask_text(&checked, redact, kind == Use::Args);
-            let changed = usize::from(clean != text);
-            (clean, changed)
+            let changes = if clean == text { vec![] } else { vec![Default::default()] };
+            (clean, changes)
         });
         self.inner.report(found);
         out.map_or(message, |(out, _)| out)
@@ -515,9 +587,9 @@ fn is_complete(message: &[u8]) -> bool {
 fn replace(message: &[u8], at: &[u32], new: impl Fn(&str) -> Option<String>) -> Vec<u8> {
     let mut done = false;
     edit(message, &mut |path, text| {
-        let Some(new) = (!done && path == at).then(|| new(text)).flatten() else { return (text.into(), 0) };
+        let Some(new) = (!done && path == at).then(|| new(text)).flatten() else { return (text.into(), vec![]) };
         done = true;
-        (new, 1)
+        (new, vec![Default::default()])
     })
     .unwrap_or_else(|| message.to_vec())
 }
@@ -525,6 +597,10 @@ fn replace(message: &[u8], at: &[u32], new: impl Fn(&str) -> Option<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(n: usize) -> Changes {
+        vec![Default::default(); n]
+    }
     use crate::vault::Detector;
 
     const KEY: &str = "sk-live-fake-sample-0001";
@@ -558,13 +634,13 @@ mod tests {
         message.extend(nest(&[2, 7], format!("ask {KEY} {long}").as_bytes()));
         message.extend(nest(&[3], &[0xff, 0xfe, 0x00])); // bytes
         message.extend([0x25, 1, 2, 3, 4]); // field 4, fixed32
-        let mut same = |_: &[u32], text: &str| (text.to_owned(), 0);
+        let mut same = |_: &[u32], text: &str| (text.to_owned(), vec![]);
         assert_eq!(edit(&message, &mut same).unwrap(), message);
 
         let new = edit(&message, &mut |_, text| {
             let new = text.replace(KEY, "K");
             let n = usize::from(new != text);
-            (new, n)
+            (new, found(n))
         })
         .unwrap();
         assert_eq!(texts(&new), [(vec![2, 7], format!("ask K {long}"))]);
@@ -580,8 +656,9 @@ mod tests {
         assert!(fields(text.as_bytes()).is_some());
         for text in [text, &format!("{}{}", "jB", "a".repeat(66))] {
             let whole = text.to_owned();
-            let new =
-                edit(&nest(&[1], text.as_bytes()), &mut |_, t| (t.replace(&whole, "GHOST"), usize::from(t == whole)));
+            let new = edit(&nest(&[1], text.as_bytes()), &mut |_, t| {
+                (t.replace(&whole, "GHOST"), found(usize::from(t == whole)))
+            });
             assert_eq!(new.unwrap(), nest(&[1], b"GHOST"));
         }
     }
@@ -634,7 +711,7 @@ mod tests {
     #[test]
     fn control_characters_do_not_hide_a_text() {
         let bell = format!("\u{1b}[31m{KEY}\u{1b}[0m \u{7}");
-        let new = edit(&nest(&[1, 2], bell.as_bytes()), &mut |_, t| (t.replace(KEY, "K"), 1)).unwrap();
+        let new = edit(&nest(&[1, 2], bell.as_bytes()), &mut |_, t| (t.replace(KEY, "K"), found(1))).unwrap();
         assert_eq!(new, nest(&[1, 2], bell.replace(KEY, "K").as_bytes()));
 
         // Also a command that reads as a message: field 1 with 35 bytes, then field 1 with the rest.

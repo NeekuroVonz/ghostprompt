@@ -1,7 +1,11 @@
 //! Detection rules and the in-memory two-way map between real values and ghost tokens.
 //! Nothing in this module is ever written to disk.
 
-use crate::{guard, sql};
+use crate::{body, guard, sql};
+use base64::{
+    Engine, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use regex::{Captures, Regex, RegexBuilder};
 use serde::Serialize;
 use serde_json::Value;
@@ -55,7 +59,47 @@ impl Kind {
 pub struct Hit {
     pub kind: Kind,
     pub original: String,
+    /// Empty if the value was not replaced.
     pub ghost: String,
+}
+
+/// A file inside a text, as base64 alone or in a `data:` URL.
+struct File<'a> {
+    before: &'a str,
+    bytes: Vec<u8>,
+    engine: GeneralPurpose,
+}
+
+impl<'a> File<'a> {
+    fn in_text(key: &str, text: &'a str) -> Option<Self> {
+        // Encrypted or signed by the service, which needs it back unchanged.
+        let key = key.to_ascii_lowercase();
+        if key.contains("signature") || key.contains("encrypted") {
+            return None;
+        }
+        let start = if text.starts_with("data:") { text.find(";base64,")? + 8 } else { 0 };
+        let (before, data) = text.split_at(start);
+        // The shortest private values have ten characters.
+        if data.len() < 14 || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/-_=\r\n".contains(&b)) {
+            return None;
+        }
+        let alphabet = if data.contains(['-', '_']) { alphabet::URL_SAFE } else { alphabet::STANDARD };
+        let config = GeneralPurposeConfig::new()
+            .with_encode_padding(data.ends_with('='))
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent);
+        let engine = GeneralPurpose::new(&alphabet, config);
+        let bytes = if data.contains(['\r', '\n']) {
+            engine.decode(data.replace(['\r', '\n'], ""))
+        } else {
+            engine.decode(data)
+        };
+        Some(Self { before, bytes: bytes.ok()?, engine })
+    }
+
+    fn pack(&self, bytes: &[u8]) -> String {
+        self.before.to_owned() + &self.engine.encode(bytes)
+    }
 }
 
 /// Fields whose string value is itself a JSON document (streamed or whole).
@@ -191,6 +235,37 @@ fn without_colors(text: &str) -> (Cow<'_, str>, impl Fn(Range<usize>) -> Range<u
         let start = back(range.start, cuts.partition_point(|(at, _)| *at <= range.start));
         start..back(range.end, cuts.partition_point(|(at, _)| *at < range.end))
     })
+}
+
+/// Line breaks and punctuation as JSON writes them. JSON inside a text keeps them like that.
+static ESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\+(?:([nrtbf])|u00([2-7][0-9a-fA-F]))").unwrap());
+
+/// The text with those characters put back, each behind spaces, so that every range stays the same.
+/// `\nsk-…` would otherwise read as one word that starts with an n.
+fn without_escapes(text: &str) -> Cow<'_, str> {
+    ESCAPE.replace_all(text, |c: &Captures| {
+        let char = match (c.get(1).map(|m| m.as_str()), c.get(2)) {
+            (Some("n"), _) => '\n',
+            (None, Some(code)) => u8::from_str_radix(code.as_str(), 16).map_or(' ', char::from),
+            _ => ' ',
+        };
+        if char.is_ascii_alphanumeric() { c[0].into() } else { format!("{char:>0$}", c[0].len()) }
+    })
+}
+
+/// Adds what another reading of `text` found.
+fn merge(text: &str, known: &mut Vec<(Range<usize>, Kind)>, more: Vec<(Range<usize>, Kind)>) {
+    for (range, kind) in more {
+        match known.iter_mut().find(|(r, _)| r.start < range.end && range.start < r.end) {
+            None => known.push((range, kind)),
+            // The first reading took the letter of an escape for the start of the value.
+            Some((r, _)) if r.end == range.end && r.start < range.start && text[..r.start].ends_with('\\') => {
+                r.start = range.start;
+            }
+            Some(_) => {}
+        }
+    }
+    known.sort_by_key(|(r, _)| r.start);
 }
 
 /// All rules compiled into one leftmost-first pattern, so overlapping rules never double-mask.
@@ -521,20 +596,22 @@ impl Vault {
     /// them gives them away. A password that a tool call wrote into a file comes back like that.
     fn learn(&self, rules: &Detector, key: &str, text: &str) -> Found {
         let (plain, original) = without_colors(text);
-        let mut spans: Vec<_> = rules.spans(&plain).into_iter().map(|(r, kind)| (original(r), kind)).collect();
-        let mut tables: Vec<_> = sql::tables(&plain).into_iter().map(&original).collect();
+        let read = |text: &str| {
+            let tables = sql::tables(text).into_iter().map(|r| (r, Kind::Table)).collect::<Vec<_>>();
+            [rules.spans(text), tables]
+        };
+        let mut found = read(&plain).map(|list| list.into_iter().map(|(r, kind)| (original(r), kind)).collect());
+        let mut add = |more: [Vec<_>; 2]| found.iter_mut().zip(more).for_each(|(known, more)| merge(text, known, more));
+        if let Cow::Owned(unescaped) = without_escapes(&plain) {
+            add(read(&unescaped).map(|list| list.into_iter().map(|(r, kind)| (original(r), kind)).collect()));
+        }
         if matches!(plain, Cow::Owned(_)) {
             // A color can also be all that separates a value from the next word.
             let spaced = COLOR.replace_all(text, |c: &Captures| " ".repeat(c[0].len()));
-            for (range, kind) in rules.spans(&spaced) {
-                if spans.iter().all(|(r, _)| r.end <= range.start || range.end <= r.start) {
-                    spans.push((range, kind));
-                }
-            }
-            spans.sort_by_key(|(r, _)| r.start);
-            tables.extend(sql::tables(&spaced));
+            add(read(&without_escapes(&spaced)));
         }
-        let found = Found { spans, tables };
+        let [spans, tables] = found;
+        let found = Found { spans, tables: tables.into_iter().map(|(r, _)| r).collect() };
         let mut names: Vec<(Kind, &str)> = found.tables.iter().map(|r| (Kind::Table, &text[r.clone()])).collect();
         if TABLE_KEY.is_match(key) && IDENTIFIER.is_match(text) {
             names.push((Kind::Table, text));
@@ -609,6 +686,32 @@ impl Vault {
         out
     }
 
+    /// Masks the file that `text` holds as base64. None if there is none, or nothing to mask in it.
+    /// A value that cannot be replaced gives a hit without a ghost, and the request must not be sent.
+    fn mask_file(&self, rules: &Detector, key: &str, text: &str, hits: &mut Vec<Hit>) -> Option<String> {
+        let file = File::in_text(key, text)?;
+        let mut found = vec![];
+        let new = body::edit(&file.bytes, None, &mut |_, text| {
+            let (new, more) = self.mask_body(rules, text);
+            let changes = more.iter().map(|h| (h.original.clone(), h.ghost.clone())).collect();
+            found.extend(more);
+            (new, changes)
+        });
+        let Some(new) = new else {
+            if found.is_empty() {
+                found.push(Hit {
+                    kind: Kind::Id,
+                    original: "a file that cannot be unpacked".into(),
+                    ghost: String::new(),
+                });
+            }
+            hits.extend(found.into_iter().map(|h| Hit { ghost: String::new(), ..h }));
+            return Some(text.into());
+        };
+        hits.extend(found);
+        (new != file.bytes).then(|| file.pack(&new))
+    }
+
     /// Masks a request body. JSON is masked string by string, so escapes such as `\n` in front of
     /// a secret cannot hide it. An untouched body comes back byte for byte.
     pub fn mask_body(&self, rules: &Detector, body: &str) -> (String, Vec<Hit>) {
@@ -621,11 +724,20 @@ impl Vault {
                 // First learn from the whole body: a name may be used before the SQL that reveals it.
                 let mut found = VecDeque::new();
                 map_strings("", &mut json, &mut |key, s| {
+                    if let Some(file) = File::in_text(key, s) {
+                        let _ = body::edit(&file.bytes, None, &mut |_, text| {
+                            self.learn(rules, "", text);
+                            (text.into(), vec![])
+                        });
+                    }
                     found.push_back(self.learn(rules, key, s));
                     s.into()
                 });
                 map_strings("", &mut json, &mut |key, s| {
                     let found = found.pop_front().expect("both passes visit the same strings");
+                    if let Some(masked) = self.mask_file(rules, key, s, &mut hits) {
+                        return masked;
+                    }
                     if is_secret_field(key, s) {
                         let Some(ghost) = self.ghost_for(Kind::Secret, s, &lower) else { return s.into() };
                         hits.push(Hit { kind: Kind::Secret, original: s.into(), ghost: ghost.clone() });
@@ -635,10 +747,10 @@ impl Vault {
                 });
                 json.to_string()
             }
-            _ => {
+            _ => self.mask_file(rules, "", body, &mut hits).unwrap_or_else(|| {
                 let found = self.learn(rules, "", body);
                 self.mask_text(found, body, &lower, "", &mut hits)
-            }
+            }),
         };
         if hits.is_empty() { (body.into(), hits) } else { (masked, hits) }
     }
@@ -655,6 +767,9 @@ impl Vault {
                 let m = caps.get(0).unwrap();
                 let numeric = m.as_str().starts_with(|c: char| c.is_ascii_digit());
                 let before = &text[..m.start()];
+                // `\u0027` in front is a quote, not a number.
+                let escape = before.len().checked_sub(6).and_then(|at| before.get(at..));
+                let before = if escape.is_some_and(|e| ESCAPE.is_match(e)) { "" } else { before };
                 // 192.0.2.1 inside 1192.0.2.1 or 192.0.2.1.5 is some other number.
                 let glued = numeric
                     && (before.strip_suffix('.').unwrap_or(before).ends_with(|c: char| c.is_ascii_digit())
@@ -767,6 +882,49 @@ mod tests {
     fn setup() -> (Vault, Detector) {
         let keywords = ["demo_shipping_orders", "demo_vip_customers", "db-prod.demo-internal.example"];
         (Vault::default(), Detector::new(&keywords.map(String::from)))
+    }
+
+    #[test]
+    fn files_in_base64_are_masked() {
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE};
+        let rules = Detector::new(&[]);
+        let notes = "Ghi ch\u{fa} \u{1f600}\u{fb}\u{ff}: SELECT * FROM ship_orders -- mai.tran@harborline.example\n";
+        let whole = STANDARD.encode(notes);
+        let wrapped = whole.as_bytes().chunks(76).map(|l| str::from_utf8(l).unwrap()).collect::<Vec<_>>();
+        for (before, data) in [
+            ("", STANDARD.encode(notes)),
+            ("", STANDARD_NO_PAD.encode(notes)),
+            ("", URL_SAFE.encode(notes)),
+            ("", wrapped.join("\r\n")),
+            ("data:text/plain;charset=utf-8;base64,", STANDARD.encode(notes)),
+        ] {
+            let vault = Vault::default();
+            // The name of the table stands before the file that reveals it.
+            let body = serde_json::json!({"text": "What is in ship_orders?", "data": format!("{before}{data}")});
+            let (masked, hits) = vault.mask_body(&rules, &body.to_string());
+            let json: Value = serde_json::from_str(&masked).unwrap();
+            assert_eq!(json["text"], "What is in table_01?");
+            let file = File::in_text("data", json["data"].as_str().unwrap()).unwrap();
+            assert_eq!(file.before, before);
+            let text = String::from_utf8(file.bytes).unwrap();
+            assert_eq!(
+                text,
+                notes.replace("ship_orders", "table_01").replace("mai.tran@harborline.example", "user_01@ghost.local")
+            );
+            assert!(hits.iter().all(|h| !h.ghost.is_empty()), "{hits:?}");
+        }
+        // Clean files, ids and data that a service signed or encrypted stay as they are.
+        let signed = STANDARD.encode(notes);
+        for (key, value) in [
+            ("data", STANDARD.encode("Nothing private is in here.")),
+            ("id", "6b2f503a-9ff4-83ec-b8e3-2d0d48ba35e2".into()),
+            ("name", "watchConversationTopics".into()),
+            ("encrypted_content", signed.clone()),
+            ("thoughtSignature", signed),
+        ] {
+            let body = serde_json::json!({ key: value }).to_string();
+            assert_eq!(Vault::default().mask_body(&rules, &body), (body, vec![]), "{key}");
+        }
     }
 
     #[test]
@@ -949,6 +1107,39 @@ mod tests {
         let (masked, hits) = vault.mask_body(&rules, text);
         assert_eq!(vault.unmask_text(&masked, false, false), text, "round trip");
         hits.into_iter().map(|h| h.original).collect()
+    }
+
+    #[test]
+    fn escapes_in_front_of_a_value_do_not_hide_it() {
+        let key = concat!("sk-live-", "FakeSampleKey0001");
+        for (text, want) in [
+            ("~", key),
+            ("~", "10.1.2.3"),
+            ("~", "0912345678"),
+            ("~", "mai.tran@harborline.example"),
+            ("~", "db-main.demo.internal"),
+            ("pass=~", "Fake2026!"),
+            ("SELECT * FROM ~ WHERE id = 1", "demo_orders"),
+            ("UPDATE ~\nSET id = 1", "demo_orders"),
+            ("SELECT id\nFROM\n~\nWHERE id = 1", "demo_orders"),
+        ] {
+            for before in ["\n", "\r\n", "\t", "<", "'"] {
+                let mut text = format!("made up{before}{}\n", text.replace('~', want));
+                // The output of a command, in the JSON of a tool, in the JSON of a request.
+                for depth in 1..4 {
+                    text = serde_json::json!({ "output": text })
+                        .to_string()
+                        .replace('<', "\\u003c")
+                        .replace('\'', "\\u0027");
+                    let body = serde_json::json!({ "text": text }).to_string();
+                    assert_eq!(found(&body), [want], "{depth}: {body}");
+                    assert_eq!(found(&format!("log: {text}")), [want], "{depth}: {text}");
+                }
+            }
+        }
+        assert_eq!(found("made up\npass=fakesample"), [""; 0], "too plain, with a real line break too");
+        // A value that has such letters itself stays in one piece.
+        assert_eq!(found(r#"password: "ab\ncd12""#), [r"ab\ncd12"]);
     }
 
     #[test]

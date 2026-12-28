@@ -19,6 +19,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const NOT_SENT: &str =
+    "Not sent: a file in it shows private data that cannot be replaced there, or could not be unpacked.";
+
 /// The first free one is used, because other developer tools like 8787 too.
 pub const PORTS: std::ops::RangeInclusive<u16> = 8787..=8796;
 static PORT: AtomicU16 = AtomicU16::new(*PORTS.start());
@@ -74,7 +77,15 @@ const SIGN_IN: [(&str, &str); 4] = [
 /// refresh token makes the service sign the user out, so such a request always goes out as it is.
 fn asks_for_token(body: &str) -> bool {
     match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(json) => json["grant_type"].is_string(),
+        // A prompt has words or a list of messages; of a token request only the scope has spaces.
+        Ok(serde_json::Value::Object(json)) => {
+            json.get("grant_type").is_some_and(|v| v.is_string())
+                && json.iter().all(|(key, value)| match value {
+                    serde_json::Value::String(text) => key == "scope" || !text.contains(char::is_whitespace),
+                    value => !value.is_object() && !value.is_array(),
+                })
+        }
+        Ok(_) => false,
         Err(_) => !body.contains(char::is_whitespace) && body.split('&').any(|pair| pair.starts_with("grant_type=")),
     }
 }
@@ -96,6 +107,8 @@ impl Default for Config {
                 "api.openai.com",
                 "chatgpt.com",
                 "*.chatgpt.com",
+                // Files attached in ChatGPT
+                "*.oaiusercontent.com",
                 "api.anthropic.com",
                 "claude.ai",
                 "generativelanguage.googleapis.com",
@@ -105,6 +118,8 @@ impl Default for Config {
                 // Cursor, but not its sign-in pages
                 "api*.cursor.sh",
                 "*.api*.cursor.sh",
+                "*.gcpp.cursor.sh",
+                "repo42.cursor.sh",
                 DEMO_HOST,
             ]),
             // Everything common is detected by the rules; keywords are for names only the company knows.
@@ -277,6 +292,8 @@ pub struct Shared {
     /// Tokens that a service handed out itself, with its host. It knows them already and needs
     /// them back unchanged.
     issued: Mutex<HashSet<(String, String)>>,
+    /// The announced size of a file by the address it will be sent to.
+    uploads: Mutex<HashMap<String, usize>>,
     /// Handshakes in a row that a client gave up on, per host.
     refusals: Mutex<HashMap<String, u32>>,
     let_through: Mutex<HashSet<String>>,
@@ -314,6 +331,7 @@ impl Shared {
             next_id: AtomicU64::new(1),
             log: Mutex::default(),
             issued: Mutex::default(),
+            uploads: Mutex::default(),
             refusals: Mutex::default(),
             let_through: Mutex::default(),
             crashes: AtomicU64::new(0),
@@ -379,10 +397,11 @@ impl Shared {
     // --- traffic log -------------------------------------------------------------------------
 
     /// Masks an outgoing payload, or only measures the exposure when the shield is off.
-    /// Returns the payload to send and the id of its record.
-    pub fn outbound(&self, method: &str, host: &str, path: &str, body: &str) -> (String, u64) {
+    /// Returns the payload to send and the id of its record. There is none if it holds a file with
+    /// a value that cannot be replaced, so it must not be sent.
+    pub fn outbound(&self, method: &str, host: &str, path: &str, body: &str) -> (Option<String>, u64) {
         if is_sign_in(host, path) || asks_for_token(body) {
-            return (body.to_owned(), self.add_sign_in(method, host, path));
+            return (Some(body.to_owned()), self.add_sign_in(method, host, path));
         }
         let shielded = self.shield.load(Relaxed);
         let rules = self.rules();
@@ -395,14 +414,19 @@ impl Shared {
             self.stats.leaked.fetch_add(hits.iter().map(|h| h.original.len() as u64).sum(), Relaxed);
             (body.to_owned(), hits)
         };
+        let refused = shielded && hits.iter().any(|h| h.ghost.is_empty());
+        let blank = self.blank(method, host, path);
         let id = self.add_record(Record {
             shielded,
-            hits: unique(vec![], hits),
+            hits: if refused { whole(unique(vec![], hits)) } else { unique(vec![], hits) },
             original_snippet: snippet(body),
-            masked_snippet: snippet(&sent),
-            ..self.blank(method, host, path)
+            masked_snippet: if refused { String::new() } else { snippet(&sent) },
+            ..blank
         });
-        (sent, id)
+        if refused {
+            self.refuse(id, host);
+        }
+        ((!refused).then_some(sent), id)
     }
 
     fn add_sign_in(&self, method: &str, host: &str, path: &str) -> u64 {
@@ -423,11 +447,13 @@ impl Shared {
         if is_sign_in(host, path) {
             return (Some(bytes.to_vec()), record.unwrap_or_else(|| self.add_sign_in(method, host, path)));
         }
-        if proto::is_text(bytes)
+        if boundary.is_none()
+            && !body::is_file(bytes)
+            && proto::is_text(bytes)
             && let Ok(text) = std::str::from_utf8(bytes)
         {
             let (sent, id) = self.outbound(method, host, path, text);
-            return (Some(sent.into()), id);
+            return (sent.map(String::into_bytes), id);
         }
         let id = record.unwrap_or_else(|| self.add_record(self.blank(method, host, path)));
         let sent = self.rewrite(id, host, Service::of(path), bytes, &|b, f| body::edit(b, boundary, f), &|b| {
@@ -435,22 +461,40 @@ impl Shared {
         });
         let binary = body::binary(bytes, boundary);
         let note = match &sent {
-            None => {
-                "Not sent: a file in it shows private data that cannot be replaced there, or could not be unpacked."
-                    .into()
-            }
             Some(_) if binary > 0 => {
                 format!("Binary data ({binary} bytes): only the texts visible in it were checked.")
             }
-            Some(_) => return (sent, id),
+            _ => return (sent, id),
         };
-        self.update(Some(id), |r| {
-            r.note = Some(note);
-            if sent.is_none() {
-                r.phase = Phase::Failed;
-            }
-        });
+        self.update(Some(id), |r| r.note = Some(note));
         (sent, id)
+    }
+
+    /// Many AI apps only show a general error, so the user hears the reason from GhostPrompt: once a
+    /// minute for each host, because those apps also try again by themselves.
+    fn refuse(&self, id: u64, host: &str) {
+        self.update(Some(id), |r| {
+            r.phase = Phase::Failed;
+            r.note = Some(NOT_SENT.into());
+        });
+        let told = |r: &Record| {
+            r.id != id && r.host == host && r.note.as_deref() == Some(NOT_SENT) && now_ms() < r.time + 60_000
+        };
+        if !self.log.lock().held().records.iter().any(told) {
+            self.notify(&format!("A request to {host} was stopped"), NOT_SENT);
+        }
+    }
+
+    pub fn expect_upload(&self, address: String, size: usize) {
+        let mut uploads = self.uploads.lock().held();
+        if uploads.len() >= 1000 {
+            uploads.clear();
+        }
+        uploads.insert(address, size);
+    }
+
+    pub fn upload_size(&self, address: &str) -> Option<usize> {
+        self.uploads.lock().held().get(address).copied()
     }
 
     fn is_issued(&self, host: &str, text: &str) -> bool {
@@ -468,7 +512,7 @@ impl Shared {
 
     /// The same for one protobuf message of request `id`. None if the message cannot be read.
     pub fn outbound_proto(&self, id: u64, host: &str, service: Service, message: &[u8]) -> Option<Vec<u8>> {
-        self.rewrite(id, host, service, message, &proto::edit, &proto::readable)
+        self.rewrite(id, host, service, message, &proto::edit_all, &proto::readable)
     }
 
     fn rewrite(
@@ -483,24 +527,29 @@ impl Shared {
         let shielded = self.shield.load(Relaxed);
         let rules = self.rules();
         let pass = |hits: &mut Vec<Hit>| {
-            edit(message, &mut |path, text| {
+            let mut refused = false;
+            let new = edit(message, &mut |path, text| {
                 if service.is_signed(true, path) || self.is_issued(host, text) {
-                    return (text.into(), 0);
+                    return (text.into(), vec![(text.into(), text.into())]);
                 }
                 let (new, found) = if shielded {
                     self.vault.mask_body(&rules, text)
                 } else {
                     (text.into(), Vault::exposed(&rules, text))
                 };
-                let n = if shielded { found.len() } else { 0 };
+                let pairs = |h: &Hit| (h.original.clone(), h.ghost.clone());
+                let changes = if shielded { found.iter().map(pairs).collect() } else { vec![] };
+                refused |= shielded && found.iter().any(|h| h.ghost.is_empty());
                 hits.extend(found);
-                (new, n)
-            })
+                (new, changes)
+            });
+            new.filter(|_| !refused)
         };
         // First learn from the whole message: a name may be used before the SQL that reveals it.
         let mut hits = vec![];
         if pass(&mut hits).is_none() {
-            self.update(Some(id), |r| r.hits = unique(std::mem::take(&mut r.hits), hits));
+            self.update(Some(id), |r| r.hits = whole(unique(std::mem::take(&mut r.hits), hits)));
+            self.refuse(id, host);
             return None;
         }
         let mut hits = vec![];
@@ -722,6 +771,14 @@ impl Shared {
     }
 }
 
+/// Texts in binary files are read several times, without a few letters at the ends. Keeps only the
+/// values that are not a part of another one.
+fn whole(mut hits: Vec<Hit>) -> Vec<Hit> {
+    let all = hits.clone();
+    hits.retain(|h| !all.iter().any(|a| a.original.len() > h.original.len() && a.original.contains(&h.original)));
+    hits
+}
+
 fn unique(mut all: Vec<Hit>, new: Vec<Hit>) -> Vec<Hit> {
     for hit in new {
         if !all.contains(&hit) {
@@ -750,6 +807,114 @@ pub fn snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    /// The bytes that leave for `bytes` in a body of an unknown kind.
+    fn leaves(state: &Shared, bytes: &[u8]) -> Option<Vec<u8>> {
+        state.outbound_bytes(("POST", "api2.cursor.sh", "/x"), None, None, bytes).0
+    }
+
+    fn shielded() -> Arc<Shared> {
+        let state = Shared::with_vault(std::env::temp_dir().join("ghostprompt-none"), Vault::default());
+        state.shield.store(true, Relaxed);
+        state
+    }
+
+    fn has(bytes: &[u8], what: &str) -> bool {
+        bytes.windows(what.len()).any(|w| w == what.as_bytes())
+    }
+
+    fn field(number: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![number << 3 | 2];
+        let mut n = data.len();
+        while n > 127 {
+            out.push(n as u8 | 128);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        [out, data.to_vec()].concat()
+    }
+
+    #[test]
+    fn no_reading_of_a_body_loses_what_the_other_one_found() {
+        // Reads as a message (a text of 10 bytes, then one of 38) and as an old text. The number is
+        // only a phone number where the message ends it, the addresses only in the text.
+        let body = [&b"\n\x0a0912345678"[..], b"2& caf\xe9 10.24.8.15 x 10.24.8.16 xxxxxxxx"].concat();
+        assert!(proto::is_message(&body), "{}", body.len());
+        let sent = leaves(&shielded(), &body).unwrap_or_default();
+        for value in ["0912345678", "10.24.8.15", "10.24.8.16"] {
+            assert!(!has(&sent, value), "{value} in {}", String::from_utf8_lossy(&sent));
+        }
+    }
+
+    #[test]
+    fn an_issued_token_inside_a_message_keeps_the_message_whole() {
+        let state = shielded();
+        let token = format!("sk-live-{}", "FakeSampleKey000000000000000000001");
+        state.note_issued("api2.cursor.sh", &token);
+        let message = field(3, &field(1, token.as_bytes()));
+        assert_eq!(state.outbound_proto(1, "api2.cursor.sh", Service::Rpc, &message).unwrap(), message);
+    }
+
+    #[test]
+    fn binary_fields_of_a_message_are_checked() {
+        let state = shielded();
+        let send = |data: &[u8]| {
+            let message = [field(1, b"hello there"), field(2, &field(4, data))].concat();
+            state.outbound_proto(1, "api2.cursor.sh", Service::Agent, &message)
+        };
+        let old = send(b"\xff\xe9 mail mai.tran@harborline.example \xe9").unwrap();
+        assert!(!has(&old, "mai.tran") && proto::is_message(&old));
+        let picture = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\xff";
+        assert!(send(picture).is_some_and(|sent| has(&sent, "IHDR")));
+        let tagged = [&picture[..], b"\x00Comment: mail mai.tran@harborline.example\x00\xff"].concat();
+        assert!(send(&tagged).is_none(), "a value that cannot be replaced must not leave");
+    }
+
+    #[test]
+    fn a_request_with_a_file_that_cannot_be_masked_is_not_sent() {
+        let state = shielded();
+        let picture = |text: &str| {
+            let file = [b"\x89PNG\r\n\x1a\n\0\0\0\xff\0", text.as_bytes(), b"\0\xfe\0"].concat();
+            format!(r#"{{"image_url":"data:image/png;base64,{}"}}"#, STANDARD.encode(file))
+        };
+        let clean = picture("Made with a paint program");
+        assert_eq!(state.outbound("POST", "api.openai.com", "/v1/x", &clean).0.unwrap(), clean);
+        let private = picture("Author mai.tran@harborline.example");
+        let told = Arc::new(Mutex::new(vec![]));
+        let seen = told.clone();
+        state.on_change(move |note| seen.lock().unwrap().extend(note.map(|(title, _)| title.to_owned())));
+        assert!(state.outbound("POST", "api.openai.com", "/v1/x", &private).0.is_none(), "the app tries twice");
+        let (sent, id) = state.outbound("POST", "api.openai.com", "/v1/x", &private);
+        assert!(sent.is_none());
+        let record = state.record(id).unwrap();
+        assert_eq!((record.phase, record.note.as_deref()), (Phase::Failed, Some(NOT_SENT)));
+        assert_eq!(record.hits[0].original, "mai.tran@harborline.example");
+        // The same inside a protobuf text.
+        let message =
+            [&[0x0a, 0x80 | (private.len() & 127) as u8, (private.len() >> 7) as u8], private.as_bytes()].concat();
+        let id = state.add_record(state.blank("POST", "api2.cursor.sh", "/x"));
+        assert!(state.outbound_proto(id, "api2.cursor.sh", Service::Rpc, &message).is_none());
+        let record = state.record(id).unwrap();
+        assert_eq!((record.phase, record.note.as_deref()), (Phase::Failed, Some(NOT_SENT)));
+        let stopped = ["api.openai.com", "api2.cursor.sh"].map(|host| format!("A request to {host} was stopped"));
+        assert_eq!(*told.lock().unwrap(), stopped, "one notification for each host");
+        // With the shield off everything passes.
+        state.shield.store(false, Relaxed);
+        assert_eq!(state.outbound("POST", "api.openai.com", "/v1/x", &private).0.unwrap(), private);
+    }
+
+    #[test]
+    fn a_prompt_cannot_pose_as_a_sign_in() {
+        let state = shielded();
+        for body in [
+            r#"{"grant_type":"x","messages":[{"content":"mail mai.tran@harborline.example"}]}"#,
+            r#"{"grant_type":"x","prompt":"mail mai.tran@harborline.example"}"#,
+        ] {
+            let (sent, _) = state.outbound("POST", "api.openai.com", "/v1/x", body);
+            assert!(!sent.unwrap().contains("mai.tran"), "{body}");
+        }
+    }
 
     #[test]
     fn host_patterns_match_like_the_pac_file() {
@@ -803,7 +968,7 @@ mod tests {
             format!("grant_type=refresh_token&client_id=abc&refresh_token={TOKEN}"),
         ] {
             let (sent, id) = state.outbound("POST", "api2.cursor.sh", "/oauth/token", &body);
-            assert_eq!(sent, body);
+            assert_eq!(sent.unwrap(), body);
             state.show_reply(Some(id), TOKEN, TOKEN);
             assert!(!format!("{:?}", state.record(id)).contains(TOKEN));
         }
@@ -811,7 +976,7 @@ mod tests {
             format!(r#"{{"prompt":"why does grant_type=refresh_token fail with {TOKEN}?"}}"#),
             format!("grant_type=refresh_token fails with {TOKEN}"),
         ] {
-            assert!(!state.outbound("POST", "api2.cursor.sh", "/oauth/token", &prompt).0.contains(TOKEN));
+            assert!(!state.outbound("POST", "api2.cursor.sh", "/oauth/token", &prompt).0.unwrap().contains(TOKEN));
         }
     }
 
@@ -845,7 +1010,7 @@ mod tests {
             ("api.anthropic.com", "/v1/oauth/token"),
         ] {
             let (text, id) = sent(host, path);
-            assert_eq!(text, body, "{host}{path}");
+            assert_eq!(text.unwrap(), body, "{host}{path}");
             state.show_reply(Some(id), "session-token", "session-token");
             let record = serde_json::to_string(&state.record(id).unwrap()).unwrap();
             assert!(!record.contains("mai.tran") && !record.contains("session-token"), "{record}");
@@ -862,7 +1027,7 @@ mod tests {
             ("api.anthropic.com", "/v1/messages"),
             ("ai.harborline.example", "/api/auth/login"),
         ] {
-            assert!(!sent(host, path).0.contains("mai.tran"), "{host}{path} was not masked");
+            assert!(!sent(host, path).0.unwrap().contains("mai.tran"), "{host}{path} was not masked");
         }
         let (_, id) = sent("claude.ai", "/api/chat");
         state.show_reply(Some(id), "raw", "clean");

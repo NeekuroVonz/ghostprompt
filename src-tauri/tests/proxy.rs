@@ -413,6 +413,28 @@ async fn an_upgrade_header_does_not_switch_masking_off() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_masked_file_has_the_size_that_was_announced() {
+    let rig = rig(true).await;
+    let domains = vec!["127.0.0.1".into(), "*.oaiusercontent.com".into()];
+    rig.state.save_config(Config { domains, ..Config::default() }).unwrap();
+    // The names in it are shorter than their ghost tokens.
+    let file = "SELECT * FROM a_b JOIN c_d; ping 10.9.8.7";
+    let (store, stored) = raw_upstream().await;
+    let (api, asked) = upstream(json!({"upload_url": format!("http://{store}/files/1/raw?sig=x")}).to_string()).await;
+    let ask = json!({"file_name": "a.sql", "file_size": file.len(), "mime_type": "text/plain"}).to_string();
+    let head = format!("POST http://{api}/backend-api/files HTTP/1.1\r\nhost: {api}\r\n");
+    assert!(send(rig.proxy, &head, ask.as_bytes()).await.contains("sig=x"));
+    let asked = asked.await.unwrap();
+    let asked: Value = serde_json::from_str(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let head = format!("PUT http://{store}/files/1/raw?sig=x HTTP/1.1\r\nhost: {store}\r\n");
+    assert!(send(rig.proxy, &head, file.as_bytes()).await.contains("200"));
+    let stored = stored.await.unwrap();
+    let sent = std::str::from_utf8(&stored[find(&stored, b"\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(sent.trim_end(), "SELECT * FROM table_01 JOIN table_02; ping 192.0.2.1");
+    assert_eq!(asked["file_size"], sent.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_form_with_a_picture_is_still_masked() {
     let rig = rig(true).await;
     let form = |ip: &str| {

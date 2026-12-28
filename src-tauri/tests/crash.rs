@@ -36,7 +36,7 @@ fn an_error_in_one_task_never_turns_the_shield_off() {
     assert!(state.pac().contains("PROXY"));
     let (sent, _) =
         state.outbound("POST", DEMO_HOST, "/v1/messages", r#"{"content":"mail mai.tran@harborline.example"}"#);
-    assert!(!sent.contains("mai.tran"), "{sent}");
+    assert!(!sent.unwrap().contains("mai.tran"));
 
     // The thread that called `watch_crashes` stands for the whole app.
     catch_unwind(AssertUnwindSafe(|| panic!("a made-up error"))).unwrap_err();
