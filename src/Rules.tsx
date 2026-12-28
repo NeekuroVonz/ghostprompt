@@ -73,14 +73,14 @@ function Toggle({ title, help, on, onChange }: { title: string; help: string; on
 
 // Mirrors the patterns in src-tauri/src/vault.rs and sql.rs.
 const AUTOMATIC = [
-  ["API keys and tokens", "Known formats such as sk-, glpat-, ghp_, AKIA and JWT, and values named api_key, secret or token", "API_KEY=…"],
+  ["API keys and tokens", "Known formats such as sk-, ghp_, AKIA, xai- and JWT, webhook addresses, and values named api_key, secret or token", "API_KEY=…"],
   ["Passwords", "In settings, connection strings and database URLs", "Password=…"],
   ["SQL table names", "Tables in queries and ORM code. Names like ship_orders are then masked in the whole chat", "FROM ship_orders"],
   ["Internal hosts", "Names with internal, intranet, corp, lan or local, and servers in connection strings", "db-1.corp"],
   ["Internal IP addresses", "10.x, 172.16 to 172.31 and 192.168.x", "10.24.8.15"],
   ["Email addresses", "Any address", "mai.tran@harborline.example"],
   ["Phone numbers", "Vietnamese mobile numbers and numbers that start with +", "0912 345 678"],
-  ["ID and card numbers", "Vietnamese citizen IDs and bank cards", "079123456789"],
+  ["ID and card numbers", "Bank cards, IBAN, US social security numbers and Vietnamese citizen IDs", "079123456789"],
 ];
 
 const APP_STATE = {

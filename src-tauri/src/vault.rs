@@ -1,7 +1,7 @@
 //! Detection rules and the in-memory two-way map between real values and ghost tokens.
 //! Nothing in this module is ever written to disk.
 
-use crate::{body, guard, sql};
+use crate::{body, guard, proto, sql};
 use base64::{
     Engine, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
@@ -104,7 +104,7 @@ impl<'a> File<'a> {
 
 /// Fields whose string value is itself a JSON document (streamed or whole).
 pub fn holds_json(key: &str) -> bool {
-    matches!(key, "arguments" | "partial_json")
+    matches!(key, "arguments" | "partial_json" | "payloadJson")
 }
 
 const SECRET: &str = concat!(
@@ -115,7 +115,14 @@ const SECRET: &str = concat!(
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}",
     r"|\bgl(?:pat|ptt|dt|rt|cbt|oas|soat|ft|imt|agent)-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2,}\.[0-9a-z]{6,})?",
     r"|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{36}",
-    r"|\bAIza[A-Za-z0-9_-]{35}",
+    r"|\bAIza[A-Za-z0-9_-]{35,}|\bGOCSPX-[A-Za-z0-9_-]{20,}",
+    // Groq, xAI, Perplexity and Replicate
+    r"|\b(?:gsk_|xai-|pplx-|r8_)[A-Za-z0-9]{20,}",
+    r"|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+    r"|\bshp(?:at|ca|pa|ss)_[A-Fa-f0-9]{32}|\bdop_v1_[a-f0-9]{64}",
+    // Telegram bots, and webhook addresses that let anyone post
+    r"|\b\d{8,10}:AA[A-Za-z0-9_-]{33,}",
+    r"|\bhooks\.slack\.com/services/[A-Za-z0-9/]{20,}|\bdiscord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{20,}",
     r"|\bxox[abeoprs]-[A-Za-z0-9-]{10,}",
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
 );
@@ -149,6 +156,13 @@ const SERVER: &str = concat!(
 const CARD: &str = r"\b[2-6]\d{3}(?:[ -]?\d{4}){3}\b|\b3[47]\d{2}[ -]?\d{6}[ -]?\d{5}\b";
 /// Vietnamese citizen ID: province 001 to 096, then century and gender.
 const CITIZEN: &str = r"\b0\d{2}[0-3]\d{8}\b";
+/// US social security number.
+const SSN: &str = r"\b\d{3}-\d{2}-\d{4}\b";
+/// Bank account number. Only countries that use it, then its check digits decide.
+const IBAN: &str = concat!(
+    r"\b(?:A[DELTZ]|B[AEGHRY]|C[HRYZ]|D[EKO]|E[EGS]|F[IOR]|G[BEILRT]|H[RU]|I[ELQST]|JO|K[WZ]|L[BCITUVY]|M[CDEKRTU]",
+    r"|N[LO]|P[KLST]|QA|R[OSU]|S[ACEIKMV]|T[LNR]|UA|VA|VG|XK)\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b",
+);
 const HOST: &str = concat!(
     r"(?i:\b(?:LABEL\.)+(?:LABEL-)?(?:internal|intranet|corp)(?:-LABEL)?(?:\.[a-z]{2,}){1,2}\b",
     r"|\b(?:LABEL\.)+(?:internal|intranet|corp|lan|local|localdomain|home\.arpa)\b)",
@@ -192,6 +206,17 @@ fn passes_luhn(card: &str) -> bool {
         .enumerate()
         .fold(0, |sum, (i, d)| sum + if i % 2 == 0 { d } else { d * 2 / 10 + d * 2 % 10 });
     sum.is_multiple_of(10)
+}
+
+/// The check digits of a bank account number: the remainder of 97 is 1.
+fn passes_iban(iban: &str) -> bool {
+    let plain = iban.replace(' ', "");
+    let moved = plain[4..].bytes().chain(plain[..4].bytes());
+    let rest = moved.fold(0, |rest: u32, b| match b {
+        b'0'..=b'9' => (rest * 10 + u32::from(b - b'0')) % 97,
+        _ => (rest * 100 + u32::from(b - b'A') + 10) % 97,
+    });
+    plain.len() >= 15 && rest == 1
 }
 
 /// `$DB_PASS`, `${DB_PASS}`, `!Ref`, `C:\src` (PWD is also a folder).
@@ -288,7 +313,7 @@ impl Detector {
         let build = |pattern: &str| Regex::new(pattern).expect("rules are static and keywords are escaped");
         Self {
             all: build(&format!(
-                "(?<secret>{SECRET})|{BEARER}|{URL_PASSWORD}|(?<email>{EMAIL})|(?<ip>{ip})|(?<card>{CARD})\
+                "(?<secret>{SECRET})|{BEARER}|{URL_PASSWORD}|(?<email>{EMAIL})|(?<ip>{ip})|(?<iban>{IBAN})|(?<ssn>{SSN})|(?<card>{CARD})\
                  |(?<citizen>{CITIZEN})|(?<phone>{phone})|{SERVER}|{ASSIGNED}|(?<host>{host}){}",
                 custom.iter().map(|c| format!("|{c}")).collect::<String>()
             )),
@@ -330,6 +355,8 @@ impl Detector {
             ("quoted", Kind::Secret),
             ("plain", Kind::Secret),
             ("server", Kind::Host),
+            ("iban", Kind::Id),
+            ("ssn", Kind::Id),
             ("card", Kind::Id),
             ("citizen", Kind::Id),
             ("email", Kind::Email),
@@ -345,11 +372,21 @@ impl Detector {
         };
         let range = match name {
             // The decimals of 0.0912345678 are not a phone number.
-            "phone" | "card" | "citizen" if !m.as_str().starts_with('+') && text[..m.start()].ends_with(['.', '-']) => {
+            "phone" | "card" | "citizen" | "ssn"
+                if !m.as_str().starts_with('+') && text[..m.start()].ends_with(['.', '-']) =>
+            {
                 None
             }
             "phone" => Self::phone(m),
             "card" => passes_luhn(m.as_str()).then(|| m.range()),
+            "iban" => Self::iban(m),
+            // Some numbers are never given out.
+            "ssn" => {
+                let (area, rest) = m.as_str().split_at(3);
+                let given = area != "000" && area != "666" && !area.starts_with('9');
+                let given = given && !rest.starts_with("-00") && !rest.ends_with("-0000");
+                (given && !text[m.end()..].starts_with('-')).then(|| m.range())
+            }
             "citizen" => {
                 let varied = m.as_str().chars().collect::<std::collections::HashSet<_>>().len() > 3;
                 (varied && (1..=96).contains(&m.as_str()[..3].parse().unwrap_or(0))).then(|| m.range())
@@ -366,6 +403,18 @@ impl Detector {
             _ => Some(m.range()),
         };
         (m.start(), range.map(|r| (r, kind)))
+    }
+
+    /// A longer match has swallowed a word in capitals behind the number.
+    fn iban(m: regex::Match) -> Option<Range<usize>> {
+        let mut number = m.as_str();
+        while !passes_iban(number) {
+            number = &number[..number.rfind(' ')?];
+            if number.len() < 15 {
+                return None;
+            }
+        }
+        Some(m.start()..m.start() + number.len())
     }
 
     /// An international number has 8 to 15 digits. A longer match has swallowed the numbers behind it.
@@ -748,11 +797,48 @@ impl Vault {
                 json.to_string()
             }
             _ => self.mask_file(rules, "", body, &mut hits).unwrap_or_else(|| {
+                if let Some(form) = self.mask_form(rules, body, &mut hits) {
+                    return form;
+                }
                 let found = self.learn(rules, "", body);
                 self.mask_text(found, body, &lower, "", &mut hits)
             }),
         };
         if hits.is_empty() { (body.into(), hits) } else { (masked, hits) }
+    }
+
+    /// `q=mai.tran%40harborline.example&page=1`, where the rules cannot see the address. Returns None if
+    /// `body` is no such form or holds nothing private.
+    fn mask_form(&self, rules: &Detector, body: &str, hits: &mut Vec<Hit>) -> Option<String> {
+        let fits = |b: u8| b.is_ascii_alphanumeric() || b"%+=&-._~*!'(),;:@/?$[]".contains(&b);
+        if !body.contains('=') || !body.contains(['%', '+']) || !body.bytes().all(fits) {
+            return None;
+        }
+        let encode = |text: &str| form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+        let pairs: Vec<_> = body.split('&').map(|raw| (raw, form_urlencoded::parse(raw.as_bytes()).next())).collect();
+        // `token=…` is for the rules of a text, but the name must not hide a password or a file.
+        let fields = pairs.iter().map(|(_, pair)| match pair {
+            Some((key, value)) if is_secret_field(key, value) || File::in_text(key, value).is_some() => {
+                serde_json::json!({ &**key: value })
+            }
+            Some((key, value)) => format!("{key}={value}").into(),
+            None => Value::Null,
+        });
+        let fields: Vec<Value> = fields.collect();
+        let (masked, found) = self.mask_body(rules, &Value::from(fields.clone()).to_string());
+        let masked: Vec<Value> = serde_json::from_str(&masked).ok().filter(|_| !found.is_empty())?;
+        hits.extend(found);
+        let out = pairs.iter().zip(fields.iter().zip(&masked)).map(|((raw, _), (old, new))| match new {
+            _ if old == new => raw.to_string(),
+            Value::Object(field) => {
+                field.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v.as_str().unwrap_or_default()))).collect()
+            }
+            _ => {
+                let (key, value) = new.as_str().and_then(|s| s.split_once('=')).unwrap_or_default();
+                format!("{}={}", encode(key), encode(value))
+            }
+        });
+        Some(out.collect::<Vec<_>>().join("&"))
     }
 
     /// Restores real values. `redact_secrets` leaves key tokens in place; `in_json` escapes the
@@ -799,6 +885,24 @@ impl Vault {
             });
         }
         map_strings("", json, &mut |_, s| self.unmask_text(s, redact_secrets, false));
+    }
+
+    /// Restores real values in protobuf messages that stand in JSON as base64.
+    pub fn unmask_files(&self, json: &mut Value, redact_secrets: bool) {
+        map_strings("", json, &mut |key, text| {
+            let file = File::in_text(key, text).filter(|f| proto::is_message(&f.bytes));
+            let new = file.as_ref().and_then(|file| {
+                proto::edit_all(&file.bytes, &mut |_, text| {
+                    let new = self.unmask_text(text, redact_secrets, false);
+                    let changes = if new == text { vec![] } else { vec![Default::default()] };
+                    (new, changes)
+                })
+            });
+            match (file, new) {
+                (Some(file), Some(new)) if new != file.bytes => file.pack(&new),
+                _ => text.into(),
+            }
+        });
     }
 
     /// What kinds of real values the ghost tokens in `text` stand for.
@@ -924,6 +1028,23 @@ mod tests {
         ] {
             let body = serde_json::json!({ key: value }).to_string();
             assert_eq!(Vault::default().mask_body(&rules, &body), (body, vec![]), "{key}");
+        }
+    }
+
+    #[test]
+    fn encoded_forms_are_masked_and_the_rest_keeps_its_bytes() {
+        let rules = Detector::new(&[]);
+        for (body, want) in [
+            (
+                "a=1%2c2&q=Write+to+mai.tran%40harborline.example%21&z=",
+                "a=1%2c2&q=Write+to+user_01%40ghost.local%21&z=",
+            ),
+            ("f.req=%5B%22call%200912%20345%20678%22%5D&at=x%3A1", "f.req=%5B%22call+0900000001%22%5D&at=x%3A1"),
+            ("u=x%20y&password=hunterx&token=fake01fake02", "u=x%20y&password=__GHOST_KEY_01__&token=__GHOST_KEY_02__"),
+            ("q=%5B%5C%22a%5C%5Cn10.9.8.7%5C%22%5D", "q=%5B%5C%22a%5C%5Cn192.0.2.1%5C%22%5D"),
+            ("q=nothing%20private&x=%zz", "q=nothing%20private&x=%zz"),
+        ] {
+            assert_eq!(Vault::default().mask_body(&rules, body).0, want);
         }
     }
 
@@ -1212,6 +1333,15 @@ mod tests {
             ("jdbc:postgresql://app:~@db/x", "fakePw77"),
             ("CCCD 079123456789", "079123456789"),
             ("card 4111 1111 1111 1111.", "4111 1111 1111 1111"),
+            ("pay DE89 3704 0044 0532 0130 00 ASAP PLEASE", "DE89 3704 0044 0532 0130 00"),
+            ("IBAN GB82WEST12345698765432.", "GB82WEST12345698765432"),
+            ("SSN 123-45-6789, thanks", "123-45-6789"),
+            ("~", concat!("gs", "k_FakeSampleKey000000001")),
+            ("~", concat!("xa", "i-FakeSampleKey000000001")),
+            ("~", concat!("pp", "lx-FakeSampleKey000000001")),
+            ("~", concat!("S", "G.FakeSampleKey0001.FakeSampleKey0001")),
+            ("bot ~", concat!("123456789", ":AAFakeSampleKeyFakeSampleKeyFakeSampl")),
+            ("https://~", concat!("hooks.slack", ".com/services/T0FAKE000/B0FAKE000/FakeSample")),
         ] {
             let text = &text.replace('~', want);
             assert_eq!(found(text), [want], "{text}");
@@ -1221,6 +1351,7 @@ mod tests {
             "secret: String, apiKey: process.env.OPENAI_API_KEY_2, api_key=\"YOUR_API_KEY_1234\"",
             "tests pass: 123 ok, bypass=abc123, compass: north12, the token is invalid",
             "Data Source=app.db; server = http; host=config; x() Server=localhost;Database=x",
+            "DE89 3704 0044 0532 0130 01, part 000-12-3456, 2026-123-45-6789, 123-45-6789-01",
             "id 000123456789 or 001000000001, order 4111 1111 1111 1112, 0.079123456789",
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");

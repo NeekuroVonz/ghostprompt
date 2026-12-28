@@ -9,5 +9,5 @@ export default defineConfig({
   root: at("."),
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@tauri-apps/api/core": at("ui/tauri.ts"), "@tauri-apps/api/event": at("ui/tauri.ts") } },
-  build: { outDir: at("build"), emptyOutDir: true, rolldownOptions: { input: { film: at("index.html"), ui: at("ui/index.html") } } },
+  build: { outDir: at("build"), emptyOutDir: true, rolldownOptions: { input: { film: at("index.html"), camera: at("camera.html"), ui: at("ui/index.html") } } },
 });

@@ -7,7 +7,7 @@ use crate::{
     mock,
     proto::{self, Frame, Frames, ProtoReply, Service},
     state::{DEMO_HOST, Phase, Shared, snippet},
-    stream::{Rewriter, SseRewriter},
+    stream::{ChannelRewriter, Rewriter, SseRewriter},
     upload,
     vault::Held,
 };
@@ -23,7 +23,12 @@ use hudsucker::{
     },
     hyper_util::{
         self,
-        client::legacy::connect::{HttpConnector, dns::Name},
+        client::legacy::{
+            Client,
+            connect::{HttpConnector, dns::Name},
+        },
+        rt::TokioExecutor,
+        server::conn::auto::Builder as ServerBuilder,
     },
     rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, server::ClientHello},
     tokio_tungstenite::{
@@ -47,6 +52,8 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 pub const MAX_REQUEST: usize = 64 * 1024 * 1024;
+/// As in Chrome. The default of 16 KB is too small for Gemini's replies and for the cookies of some sites.
+const MAX_HEADERS: u32 = 256 * 1024;
 
 /// Serves until the process ends.
 /// Resolves names with IPv4 first; hyper still falls back to IPv6 after 300 ms. All requests to a
@@ -104,6 +111,11 @@ pub async fn prepare(
         .https_or_http()
         .enable_all_versions()
         .wrap_connector(tcp);
+    let mut client = Client::builder(TokioExecutor::new());
+    client.http1_title_case_headers(true).http1_preserve_header_case(true).http2_max_header_list_size(MAX_HEADERS);
+    let mut server = ServerBuilder::new(TokioExecutor::new());
+    server.http1().title_case_headers(true).preserve_header_case(true);
+    server.http2().max_header_list_size(MAX_HEADERS);
     let proxy = Proxy::builder()
         .with_listener(listener)
         .with_ca(ca.authority().map_err(|e| e.to_string())?)
@@ -111,6 +123,8 @@ pub async fn prepare(
         .with_websocket_connector(Connector::Rustls(tls.into()))
         .with_http_handler(handler.clone())
         .with_websocket_handler(handler)
+        .with_client(client)
+        .with_server(server)
         .build()
         .map_err(|e| e.to_string())?;
     Ok(async move { proxy.start().await.map_err(|e| e.to_string()) })
@@ -138,6 +152,8 @@ struct Exchange {
     /// None for requests without a body, which are not listed.
     record: Option<u64>,
     service: Service,
+    /// The reply is a WebChannel, which says so in the address.
+    channel: bool,
     /// The size that this request announced for a file.
     announced: Option<usize>,
     _open: Arc<Unanswered>,
@@ -389,6 +405,12 @@ impl Handler {
             let body = StreamBody::new(rewrite(body, Reply::Sse(sse), session));
             return Response::from_parts(parts, Body::from(body));
         }
+        if exchange.channel && kind.starts_with("text/plain") {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            let channel = ChannelRewriter::new(self.state.vault.clone(), redact, session.blocked);
+            let body = StreamBody::new(rewrite(body, Reply::Channel(channel), session));
+            return Response::from_parts(parts, Body::from(body));
+        }
         let format = wire(&parts.headers);
         if format == Wire::Frames {
             if body.is_end_stream() {
@@ -524,6 +546,7 @@ fn mask_frames(
 /// A streamed reply being restored.
 enum Reply {
     Sse(SseRewriter),
+    Channel(ChannelRewriter),
     Proto(ProtoReply),
 }
 
@@ -535,6 +558,7 @@ impl Reply {
     fn inner(&self) -> &Rewriter {
         match self {
             Reply::Sse(sse) => &sse.inner,
+            Reply::Channel(channel) => &channel.inner,
             Reply::Proto(proto) => &proto.inner,
         }
     }
@@ -542,6 +566,7 @@ impl Reply {
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         match self {
             Reply::Sse(sse) => Ok(sse.push(bytes)),
+            Reply::Channel(channel) => Ok(channel.push(bytes)),
             Reply::Proto(proto) => proto.push(bytes),
         }
     }
@@ -549,6 +574,7 @@ impl Reply {
     fn finish(&mut self) -> Vec<u8> {
         match self {
             Reply::Sse(sse) => sse.finish(),
+            Reply::Channel(channel) => channel.finish(),
             Reply::Proto(proto) => proto.release(),
         }
     }
@@ -633,6 +659,7 @@ impl HttpHandler for Handler {
             return req.into();
         }
         let service = Service::of(req.uri().path());
+        let channel = req.uri().query().is_some_and(|q| q.split('&').any(|pair| pair == "VER=8"));
         let (mut req, record) = match self.outbound(req, &host).await {
             Ok(done) => done,
             Err(response) => return response.into(),
@@ -646,7 +673,7 @@ impl HttpHandler for Handler {
         }
         let open = Arc::new(Unanswered { state: self.state.clone(), record });
         let announced = req.extensions().get().map(|Announced(size)| *size);
-        self.exchange = Some(Exchange { host, record, service, announced, _open: open });
+        self.exchange = Some(Exchange { host, record, service, channel, announced, _open: open });
         req.into()
     }
 

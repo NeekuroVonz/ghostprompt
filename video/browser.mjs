@@ -21,7 +21,7 @@ export async function open(viewport) {
   const executablePath =
     process.env.CHROME ??
     `${homedir()}/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell`;
-  const browser = await chromium.launch({ executablePath });
+  const browser = await chromium.launch({ executablePath, args: process.platform === "darwin" ? ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"] : [] });
   const page = await browser.newPage({ viewport });
   const problems = [];
   page.on("pageerror", (e) => problems.push(String(e)));

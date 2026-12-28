@@ -62,7 +62,41 @@ pub struct Config {
     pub keywords: Vec<String>,
     pub redact_secrets: bool,
     pub block_injections: bool,
+    /// Which additions to the default hosts this file already has. Files from before that have none.
+    #[serde(default)]
+    pub hosts_version: u32,
 }
+
+/// Hosts that joined the defaults in version 1. Saved settings get them once, so that a host the
+/// user removes stays removed.
+const HOSTS_1: &[&str] = &[
+    "gemini.google.com",
+    // Where that page sends the chat
+    "geminiweb-pa.clients6.google.com",
+    "api.x.ai",
+    "api.deepseek.com",
+    "api.mistral.ai",
+    "codestral.mistral.ai",
+    "api.perplexity.ai",
+    // GitHub Copilot, but not its sign-in on github.com
+    "*.githubcopilot.com",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.cohere.com",
+    "api.together.ai",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "api.cerebras.ai",
+    "router.huggingface.co",
+    // Qwen, Kimi, GLM and MiniMax. No `*` for Qwen: anyone can rent a name under aliyuncs.com.
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "dashscope-us.aliyuncs.com",
+    "api.moonshot.ai",
+    "api.moonshot.cn",
+    "api.z.ai",
+    "api.minimax.io",
+];
 
 /// Sign-in calls of the AI hosts. They need the real email and token, and never carry a prompt.
 /// A path that ends in `/` covers everything below it.
@@ -101,7 +135,7 @@ fn is_sign_in(host: &str, path: &str) -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         Self {
             domains: list(&[
                 "api.openai.com",
@@ -114,23 +148,39 @@ impl Default for Config {
                 "generativelanguage.googleapis.com",
                 // Antigravity and Gemini Code Assist
                 "*cloudcode-pa.googleapis.com",
-                "*.antigravity.*",
+                "*.antigravity.google",
                 // Cursor, but not its sign-in pages
                 "api*.cursor.sh",
                 "*.api*.cursor.sh",
                 "*.gcpp.cursor.sh",
                 "repo42.cursor.sh",
                 DEMO_HOST,
-            ]),
+            ])
+            .into_iter()
+            .chain(list(HOSTS_1))
+            .collect(),
             // Everything common is detected by the rules; keywords are for names only the company knows.
             keywords: vec![],
             redact_secrets: true,
             block_injections: true,
+            hosts_version: 1,
         }
     }
 }
 
 impl Config {
+    fn with_new_hosts(mut self) -> Self {
+        if self.hosts_version < 1 {
+            // This old default also let in names that anyone can register, such as x.antigravity.example.
+            for d in self.domains.iter_mut().filter(|d| *d == "*.antigravity.*") {
+                *d = "*.antigravity.google".into();
+            }
+            self.domains.extend(HOSTS_1.iter().map(|h| h.to_string()));
+            self.hosts_version = 1;
+        }
+        self
+    }
+
     /// Cleans user input. Domains end up inside the PAC script, so only host characters pass.
     pub fn checked(mut self) -> Result<Self, String> {
         let tidy = |list: Vec<String>| {
@@ -317,7 +367,7 @@ impl Shared {
         let config: Config = std::fs::read(dir.join("config.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok())
-            .and_then(|c| c.checked().ok())
+            .and_then(|c| c.with_new_hosts().checked().ok())
             .unwrap_or_default();
         Arc::new(Self {
             dir,
@@ -1051,13 +1101,42 @@ mod tests {
             "api2.cursor.sh",
             "agent.api5.cursor.sh",
             "daily-cloudcode-pa.googleapis.com",
+            "gemini.google.com",
+            "api.x.ai",
+            "api.individual.githubcopilot.com",
+            "dashscope-intl.aliyuncs.com",
+            "cloud.antigravity.google",
         ] {
             assert!(state.is_ai_host(host), "{host}");
         }
         // A public echo service would hand the real values to any web page that asks it.
-        for host in ["httpbin.org", "www.googleapis.com", "oauth2.googleapis.com", "prod.authentication.cursor.sh"] {
+        for host in [
+            "httpbin.org",
+            "www.googleapis.com",
+            "oauth2.googleapis.com",
+            "prod.authentication.cursor.sh",
+            // Names that anyone can get
+            "dashscope-evil.oss-cn-hangzhou.aliyuncs.com",
+            "x.antigravity.evil.example",
+        ] {
             assert!(!state.is_ai_host(host), "{host}");
         }
+    }
+
+    #[test]
+    fn saved_settings_get_new_hosts_once() {
+        let dir = std::env::temp_dir().join(format!("ghostprompt-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"domains":["claude.ai","api.x.ai","*.antigravity.*"]}"#).unwrap();
+        let state = Shared::new(dir.clone());
+        let mut config = state.config();
+        assert!(state.is_ai_host("api.mistral.ai") && !state.is_ai_host("chatgpt.com"), "chatgpt.com was removed");
+        assert_eq!(config.domains.iter().filter(|d| *d == "api.x.ai").count(), 1);
+        assert!(state.is_ai_host("cloud.antigravity.google") && !state.is_ai_host("x.antigravity.evil.example"));
+        config.domains.retain(|d| d != "api.mistral.ai");
+        state.save_config(config).unwrap();
+        assert!(!Shared::new(dir.clone()).is_ai_host("api.mistral.ai"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

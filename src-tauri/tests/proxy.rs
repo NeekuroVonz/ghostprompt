@@ -539,3 +539,105 @@ async fn binary_websocket_messages_are_masked_and_restored() {
     let all = got.iter().map(|m| String::from_utf8_lossy(m).into_owned()).collect::<String>();
     assert!(got.len() == 5 && got[2] == audio && !all.contains("10.9.8.7") && !all.contains(KEY), "{all}");
 }
+
+/// Thirty made-up values of every kind the rules know, each in a sentence as people write it. The
+/// prefixes of the keys are split, so that scanners do not report this file.
+fn everyday_message() -> (String, Vec<String>) {
+    let lines = [
+        ("Write to ~", "anna.lee@harborline.example"),
+        ("and copy ~", "omar.hadi@harborline.example"),
+        ("Her phone is ~", "0912 345 678"),
+        ("his is ~", "+1 415 555 0132"),
+        ("the office is ~", "+44 20 7946 0958"),
+        ("Pay with ~", "4242 4242 4242 4242"),
+        ("or with ~", "3782 822463 10005"),
+        ("Bank account ~", "DE89 3704 0044 0532 0130 00"),
+        ("Social security number ~", "123-45-6789"),
+        ("Citizen ID ~", "079123456789"),
+        ("The Wi-Fi password is ~", "hunter2"),
+        ("DB_PASSWORD=~", "Fake-Sample-2026!"),
+        ("postgres://app:~@db/shop", "fakePw77"),
+        ("API_KEY=~", "fake0001fake0001fake"),
+        ("OpenAI ~", concat!("sk-", "proj-FakeSampleKey000000001")),
+        ("Anthropic ~", concat!("sk-", "ant-FakeSampleKey000000002")),
+        ("Groq ~", concat!("gs", "k_FakeSampleKey000000003")),
+        ("xAI ~", concat!("xa", "i-FakeSampleKey000000004")),
+        ("Google ~", concat!("AI", "zaFakeSampleKeyFakeSampleKeyFakeSample0")),
+        ("AWS ~", concat!("AK", "IAFAKESAMPLE000001")),
+        ("GitHub ~", concat!("gh", "p_FakeSampleKey000000005")),
+        ("GitLab ~", concat!("glp", "at-FakeSampleKey0000006")),
+        ("Slack ~", concat!("xo", "xb-FakeSampleKey-000007")),
+        ("Stripe ~", concat!("sk_", "live_FakeSampleKey000008")),
+        ("Hugging Face ~", concat!("h", "f_FakeSampleKeyFakeSampleKeyFake09")),
+        ("Server ~", "10.24.8.15"),
+        ("printer ~", "192.168.1.40"),
+        ("host ~", "db-prod.harborline.internal"),
+        ("SELECT * FROM ~", "ship_orders"),
+        ("JOIN ~ ON true", "vip_customers"),
+    ];
+    let text = lines.map(|(line, value)| line.replace('~', value)).join("\n");
+    (text, lines.map(|(_, value)| value.to_owned()).to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thirty_values_are_masked_in_the_request_of_every_ai_service() {
+    let (text, values) = everyday_message();
+    assert_eq!(values.len(), 30);
+    let chat = json!([{"role": "user", "content": text}]);
+    let prompt = json!([[text, 0, null], ["en"], ["", "", ""]]).to_string();
+    let form: String = json!([null, prompt])
+        .to_string()
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    for (service, kind, body) in [
+        // ChatGPT API, Grok, DeepSeek, Mistral, Perplexity, Copilot, Groq, OpenRouter, Qwen, Kimi and others
+        ("chat completions", "json", json!({"model": "m", "stream": true, "messages": chat}).to_string()),
+        ("OpenAI responses", "json", json!({"model": "m", "input": text}).to_string()),
+        (
+            "Claude",
+            "json",
+            json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]})
+                .to_string(),
+        ),
+        ("Gemini API", "json", json!({"contents": [{"role": "user", "parts": [{"text": text}]}]}).to_string()),
+        ("Codestral", "json", json!({"model": "m", "prompt": text, "suffix": ""}).to_string()),
+        (
+            "chatgpt.com",
+            "json",
+            json!({"messages": [{"author": {"role": "user"}, "content": {"parts": [text]}}]}).to_string(),
+        ),
+        ("claude.ai", "json", json!({"prompt": text, "timezone": "Europe/Paris"}).to_string()),
+        ("Gemini web", "x-www-form-urlencoded", format!("f.req={form}&at=x")),
+        // Field 1 of a protobuf message, with its length in two bytes
+        (
+            "Cursor",
+            "proto",
+            format!("\n{}{}{text}", char::from(text.len() as u8 | 0x80), char::from((text.len() >> 7) as u8)),
+        ),
+    ] {
+        let rig = rig(true).await;
+        // Each character of the protobuf head is one byte.
+        let bytes: Vec<u8> = if kind == "proto" { body.chars().map(|c| c as u8).collect() } else { body.into() };
+        let (_, sent) = post(&rig, &format!("content-type: application/{kind}\r\n"), &bytes).await;
+        let sent = String::from_utf8_lossy(&sent.unwrap()).into_owned();
+        let sent = if kind != "x-www-form-urlencoded" {
+            sent
+        } else {
+            form_urlencoded::parse(sent.as_bytes()).next().unwrap().1.into()
+        };
+        for value in &values {
+            assert!(!sent.contains(value.as_str()), "{service} sent {value}: {sent}");
+        }
+        let id = snapshot(&rig)["records"][0]["id"].as_u64().unwrap();
+        let hits = rig.state.record(id).unwrap().hits;
+        for value in &values {
+            let hit = hits.iter().find(|h| h.original == *value).unwrap_or_else(|| panic!("{service}: {value}"));
+            assert!(sent.contains(&hit.ghost) && !hit.ghost.is_empty(), "{service}: {hit:?}");
+        }
+        // A reply that repeats every ghost token gives the user every real value.
+        let reply = json!({"choices": [{"message": {"content": sent}}]}).to_string();
+        let restored = rig.state.vault.unmask_text(&reply, false, true);
+        assert!(hits.iter().all(|h| !restored.contains(&h.ghost)), "{service}: {restored}");
+    }
+}

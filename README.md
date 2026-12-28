@@ -12,15 +12,15 @@ Windows 11 · macOS 12+ · Rust · Tauri 2 · React
 
 [Watch the film](video/GhostPrompt-intro.mp4) · [Build it](#build-on-windows-11) · [Try the demo](#demo-in-one-minute) · [Limits](#limits-you-should-know) · [Contribute](#contributing)
 
-<a href="video/GhostPrompt-intro.mp4"><img src="docs/preview.gif" alt="Short preview: real values go in, ghost tokens come out, and a command that steals secrets is blocked" width="100%"></a>
+<a href="video/GhostPrompt-intro.mp4"><img src="docs/preview.gif" alt="Short preview: a haunted video tape. An AI knows a password, the word boo appears, and an email address, a phone number, a card number and a password cross a trembling line and turn into ghosts" width="100%"></a>
 
-<sub>Preview without sound. The full film is 84 seconds, with [English captions](video/GhostPrompt-intro.en.srt).</sub>
+<sub>Preview without sound. The full film is two and a quarter minutes, with a voice and [English captions](video/GhostPrompt-intro.en.srt).</sub>
 
 </div>
 
 ## What it does
 
-- **Masks what leaves.** API keys, passwords, SQL table names, internal hosts and IPs, emails, phone numbers, ID and card numbers, and your own keywords.
+- **Masks what leaves.** passwords and API keys of about 20 services, emails, phone numbers, card and bank account numbers, ID and social security numbers, SQL table names, internal hosts and IPs, and your own keywords.
 - **Restores what comes back.** Your agent reads the real names, also in streamed replies. Keys stay masked in the chat, but a file that the agent saves gets the real one.
 - **Blocks dangerous commands.** A poisoned page that tells your agent to upload `.env` gets a harmless `echo` instead.
 - **Stops key leaks.** A command that would send or encode a real key is replaced before it runs.
@@ -51,7 +51,26 @@ The simulation needs no API key, no internet and no installed CA.
 
 The demo client opens a real CONNECT tunnel and TLS session through the proxy. Only the LLM at the far end is a mock.
 
-## Tested apps
+## Tested AI services
+
+Tested on macOS on 28 December 2026 with one message that holds **30 made-up values**: 2 email addresses, 3 phone numbers, 2 card numbers, a bank account number (IBAN), 2 ID numbers, 4 passwords and tokens, 11 API keys in the formats of different services, 2 IP addresses, an internal host and 2 table names. What GhostPrompt sent was then searched for the real values.
+
+| Service | How it was tested | Masked | Real values sent | Answer restored |
+| --- | --- | --- | --- | --- |
+| Gemini, in the browser | Full chat | 30 of 30 | 0 | Yes |
+| ChatGPT, with its agent Codex | Full chat | 30 of 30 | 0 | Yes |
+| Antigravity `agy` | Full chat | 30 of 30 | 0 | Yes |
+| APIs of OpenAI, Anthropic, Gemini, Grok (xAI), Mistral, Codestral, Perplexity, Qwen, Kimi, GLM (Z.ai), MiniMax, GitHub Copilot, Groq, OpenRouter, Together, Cohere, Fireworks, Cerebras and Hugging Face | Request without an account; the real service answered with an error, as expected | 30 of 30 each | 0 | No answer to restore |
+| ChatGPT and Claude chats, Cursor | Their request formats, in the test suite | 30 of 30 each | 0 | See the next table |
+| DeepSeek | Its request format, in the test suite. The service did not answer from the test network | 30 of 30 | 0 | Not tested |
+
+All of these are on the list from the start, except the chat websites of Grok, DeepSeek, Mistral, Perplexity, Qwen, Kimi and Copilot. Those need a sign-in or a “verify you are human” check, so no full chat was tested there. **For any other AI**, add its address under **Rules and hosts**.
+
+The product names belong to their owners, who did not take part.
+
+<img src="docs/tested-apps.png" alt="Film frame: six security camera pictures, for ChatGPT, Claude, Gemini, Cursor, Antigravity and GitHub Copilot, each with the words: 30 of 30 masked" width="100%">
+
+### Desktop apps
 
 Tested on macOS on 26 and 28 December 2026. Each app got one message with four made-up values: a key, a host, a table name and an email address. The request was then searched for the real values.
 
@@ -79,9 +98,7 @@ Attached files were tested with the same four values in a text file, and with a 
 
 PDF files from Chrome and macOS and a Word file were tested with the reader itself, not in an app.
 
-Claude Code connects through GhostPrompt, but no signed-in chat was tested with it. Not tested: Gemini CLI, AI sites in a browser, and the real versions of these apps on Windows: there, the warning and the open button were tested with a stand-in for Antigravity and with Paint, which is a Store app like ChatGPT and Claude. Local models such as Ollama do not go through GhostPrompt, because their prompts never leave the machine. On one try, chatgpt.com in a browser showed a “Verify you are human” page; it is not known whether GhostPrompt caused it.
-
-<img src="docs/tested-apps.png" alt="Film frame: ChatGPT, Claude, Cursor and Antigravity, each with four values replaced by ghost tokens" width="100%">
+Claude Code connects through GhostPrompt, but no signed-in chat was tested with it. Not tested: Gemini CLI, and the real versions of these apps on Windows: there, the warning and the open button were tested with a stand-in for Antigravity and with Paint, which is a Store app like ChatGPT and Claude. Local models such as Ollama do not go through GhostPrompt, because their prompts never leave the machine. On one try, chatgpt.com in a browser showed a “Verify you are human” page; it is not known whether GhostPrompt caused it.
 
 ## Build on Windows 11
 

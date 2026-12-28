@@ -62,7 +62,10 @@ pub fn parts(pdf: &[u8], room: &mut u64) -> Option<Vec<Vec<u8>>> {
     let is_map = |(kind, s): &(Holds, Vec<u8>)| *kind == Holds::Page && find(s, b"begincodespacerange", 0).is_some();
     let (maps, streams): (Vec<_>, Vec<_>) = streams.into_iter().partition(is_map);
     let maps: Vec<_> = maps.iter().map(|(_, map)| characters(map, room)).collect::<Option<_>>()?;
-    let (mut parts, mut steps) = (vec![strings(&outside)], MAX_STEPS);
+    // Also as they are, for a text that only starts like a PDF. Without the start, or it would be read
+    // as a PDF again.
+    let mut parts = vec![strings(&outside), outside.get(5..).unwrap_or_default().to_vec()];
+    let mut steps = MAX_STEPS;
     for (kind, stream) in streams {
         let has = |what: &[u8]| find(&stream, what, 0).is_some();
         let tokens = if kind == Holds::Page && has(b"BT") { tokens(&stream) } else { vec![] };
@@ -185,7 +188,7 @@ fn base85(text: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn tokens(bytes: &[u8]) -> Vec<Token> {
-    let (mut out, mut at) = (vec![], 0);
+    let (mut out, mut at, mut in_picture) = (vec![], 0, false);
     while let Some(&c) = bytes.get(at) {
         at += 1;
         match c {
@@ -245,8 +248,13 @@ fn tokens(bytes: &[u8]) -> Vec<Token> {
                 let word = &bytes[at - 1..at + end.unwrap_or(rest.len())];
                 at += word.len() - 1;
                 // The data of a picture inside a page can have any bytes, also a parenthesis.
-                if word == b"ID" {
-                    at += find(&bytes[at..], b"\nEI", 0).or_else(|| find(&bytes[at..], b" EI", 0)).map_or(0, |i| i + 3);
+                in_picture |= word == b"BI";
+                if in_picture && word == b"ID" {
+                    in_picture = false;
+                    let blank = |b: Option<&u8>| b.is_none_or(u8::is_ascii_whitespace);
+                    let mut ends = bytes[at..].windows(3).enumerate();
+                    let end = ends.find(|(i, w)| blank(w.first()) && w[1..] == *b"EI" && blank(bytes.get(at + i + 3)));
+                    at += end.map_or(0, |(i, _)| i + 3);
                 }
                 out.push(match std::str::from_utf8(word).ok().and_then(|w| w.parse().ok()) {
                     Some(number) => Token::Number(number),
@@ -263,16 +271,25 @@ fn utf16(bytes: &[u8]) -> String {
     char::decode_utf16(units).filter_map(Result::ok).collect()
 }
 
+fn is_control(byte: u8) -> bool {
+    byte < 0x20 && !b"\t\n\r".contains(&byte)
+}
+
+fn is_binary(text: &[u8]) -> bool {
+    text.len() > 64 && text.iter().filter(|b| is_control(**b)).count() * 20 > text.len()
+}
+
 /// The strings outside the pages, one per line: author, title, links, form fields.
 fn strings(bytes: &[u8]) -> Vec<u8> {
     let texts = tokens(bytes).into_iter().filter_map(|t| match t {
         Token::Text(text) => Some(match text.strip_prefix(b"\xfe\xff") {
             Some(wide) => utf16(wide),
             // The colors of a picture are written as a string too.
-            None if body::is_curve(&text) || text.iter().any(|b| *b < 0x20 && !b"\t\n\r".contains(b)) => {
-                body::visible(&text)
+            None if body::is_curve(&text) || is_binary(&text) => body::visible(&text),
+            None => {
+                let text: Vec<u8> = text.iter().map(|b| if is_control(*b) { b'\n' } else { *b }).collect();
+                String::from_utf8_lossy(&text).into_owned()
             }
-            None => String::from_utf8_lossy(&text).into_owned(),
         }),
         _ => None,
     });
@@ -558,6 +575,27 @@ mod tests {
     }
 
     #[test]
+    fn data_of_a_picture_ends_at_the_first_sign() {
+        let (mail, cut) = ("lan.vu@harborline.example", "[(lan.vu@har) 1 (borline.example)] TJ");
+        for page in [
+            format!("BT (a) Tj ET BI ID \u{1}( EI BT {cut} ET\nBI ID \u{1}\nEI"),
+            format!("BT (a) Tj ET BI ID \u{1}(\rEI\rBT {cut} ET\nEIGHT"),
+            format!("BT /ID 9 Tf {cut} ET\nEI"),
+            format!("BT (ID) Tj /ID 9 Tf {cut} ET EI"),
+        ] {
+            assert!(text(&pdf(&[page.as_bytes()])).lines().filter(|l| l.contains(mail)).count() > 0, "{page}");
+        }
+        let after = format!("%PDF-1.7\ntrailer <</ID [<01> <02>] /Info <</Author ({mail})>> >> % EI");
+        assert!(strings(after.as_bytes()).ends_with(mail.as_bytes()));
+    }
+
+    #[test]
+    fn short_and_plain_values_are_not_skipped() {
+        let texts = text(b"%PDF-1.7\n<</Author (\x02me@x.vn\x03)>>\n% from mai@harborline.example");
+        assert!(texts.contains("me@x.vn") && texts.contains("mai@harborline.example"), "{texts:?}");
+    }
+
+    #[test]
     fn the_word_stream_in_a_text_hides_nothing() {
         let mail = "mai.tran@harborline.example";
         let title = format!("%PDF-1.7\n1 0 obj <</Title (Data stream\\nfor {mail})>> endobj\n");
@@ -565,9 +603,16 @@ mod tests {
         let title = "%PDF-1.7\n1 0 obj <</Title (Data stream design)>> endobj\n";
         let rest = pdf(&[format!("BT 1 0 0 1 5 9 Tm ({mail}) Tj ET").as_bytes()]);
         assert!(text(&[title.as_bytes(), &rest[..]].concat()).matches(mail).count() > 1);
-        let colors = b"%PDF-1.7\n[/Indexed /DeviceRGB 90 (\x01\x02 5@XBD.vJ\x03!!#$$&&\\(\\)*+,-./002234567789:)]";
-        assert!(!text(colors).contains("XBD") && !text(colors).contains("0022"));
-        assert!(!text(b"%PDF-1.7\n(!\"#$%&'*+,-./012334567789:;<=>)").contains("0123"));
+        let colors = [&b"\x01\x02\x90\xf0\x03\xa7 "[..], b"5@XBD.vJ "].concat().repeat(9);
+        let rules = crate::vault::Detector::new(&[]);
+        let colors = [b"%PDF-1.7\n[/Indexed /DeviceRGB 45 (", &colors[..], b")]"].concat();
+        let mut find = |_: &[u32], t: &str| {
+            let hits = crate::vault::Vault::exposed(&rules, t).into_iter().map(|h| (h.original, String::new()));
+            (t.into(), hits.collect())
+        };
+        assert!(body::edit(&colors, None, &mut find).is_some());
+        let curve = br#"(!"$%&'*+,-./012334567789:;<=>)"#;
+        assert!(!String::from_utf8(strings(curve)).unwrap().contains("0123"));
         // An attached PDF that is not packed has streams of its own.
         let inner = pdf(&[format!("BT 1 0 0 1 5 9 Tm ({mail}) Tj ET").as_bytes()]);
         assert!(!passes(&format!("/Type /EmbeddedFile /Length {}", inner.len()), &inner));

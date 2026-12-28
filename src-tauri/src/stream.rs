@@ -134,6 +134,14 @@ impl Rewriter {
                 self.check_and_unmask(&mut json);
                 if json == before { text.into() } else { json.to_string() }
             }
+            _ if text.starts_with(GOOGLE) => {
+                let pieces =
+                    self.pieces(&text[GOOGLE.len()..], 1).filter(|(_, used)| GOOGLE.len() + used == text.len());
+                pieces.map_or_else(
+                    || self.vault.unmask_text(text, self.redact, false),
+                    |(clean, _)| GOOGLE.to_owned() + &clean,
+                )
+            }
             // One JSON value per line. Each can hold a tool call.
             _ if text.trim().contains('\n') && text.lines().any(is_json) => text
                 .split_inclusive('\n')
@@ -144,6 +152,38 @@ impl Rewriter {
                 .collect(),
             _ => self.vault.unmask_text(text, self.redact, false),
         }
+    }
+
+    /// JSON values with their length in front, as `14\n[[1,["noop"]]]`. Google's pages count in UTF-16
+    /// units; `extra` is 1 where the line break after the number counts too. Returns the clean
+    /// pieces and how much of `text` they took, or None if it is written in some other way.
+    fn pieces(&mut self, text: &str, extra: usize) -> Option<(String, usize)> {
+        let (mut out, mut at) = (String::new(), 0);
+        while let Some((number, rest)) = text[at..].split_once('\n') {
+            let mut left = number.parse::<usize>().ok()?.checked_sub(extra)?;
+            let end = rest.char_indices().find(|(_, c)| {
+                let done = left == 0;
+                left = left.saturating_sub(c.len_utf16());
+                done
+            });
+            let Some(end) = end.map(|(i, _)| i).or((left == 0).then_some(rest.len())) else { break };
+            let piece = &rest[..end];
+            let (json, space) = piece.split_at(piece.trim_end().len());
+            let mut clean = self.whole(json) + space;
+            if extra == 0
+                && let Ok(mut json) = serde_json::from_str::<Value>(&clean)
+            {
+                let before = json.clone();
+                self.vault.unmask_files(&mut json, self.redact);
+                if json != before {
+                    clean = json.to_string() + space;
+                }
+            }
+            out += &format!("{}\n{clean}", clean.encode_utf16().count() + extra);
+            at += number.len() + 1 + end;
+        }
+        // No number is this long, so waiting for the end of the line would be pointless.
+        (text[at..].contains('\n') || text[at..].len() < 12).then_some((out, at))
     }
 
     fn check_and_unmask(&mut self, json: &mut Value) {
@@ -289,6 +329,38 @@ fn forget_tool_identity(event: &mut Value) {
     }
 }
 
+/// What Google writes in front of JSON, so that no other page can load it as a script.
+const GOOGLE: &str = ")]}'\n\n";
+
+/// WebChannel, the long reply that carries the answers on gemini.google.com. Every piece repeats
+/// the whole answer so far, so nothing has to be held back.
+pub struct ChannelRewriter {
+    pub inner: Rewriter,
+    buffer: Vec<u8>,
+}
+
+impl ChannelRewriter {
+    pub fn new(vault: Arc<Vault>, redact: bool, block: bool) -> Self {
+        Self { inner: Rewriter::new(vault, redact, block), buffer: vec![] }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.buffer.extend_from_slice(bytes);
+        let ready = self.buffer.utf8_chunks().next().map_or("", |c| c.valid()).to_owned();
+        match self.inner.pieces(&ready, 0) {
+            Some((out, used)) => {
+                self.buffer.drain(..used);
+                out.into_bytes()
+            }
+            None => self.finish(),
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
+    }
+}
+
 /// Server-Sent Events framing around a [`Rewriter`].
 pub struct SseRewriter {
     pub inner: Rewriter,
@@ -371,6 +443,7 @@ fn frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use crate::vault::Detector;
+    use base64::Engine;
     use serde_json::json;
 
     const KEY: &str = "sk-live-fake-sample-0001";
@@ -471,6 +544,47 @@ mod tests {
             + &anthropic("text_delta", "KEY_01__")
             + STOP;
         assert_eq!(run(&mut SseRewriter::new(vault(), false, false), &stream, 9), KEY);
+    }
+
+    #[test]
+    fn the_length_in_front_of_a_piece_follows_the_real_values() {
+        let vault = vault();
+        let (ghost, _) = vault.mask_body(&Detector::new(&[]), "mai.tran@harborline.example");
+        let piece = |mail: &str| {
+            let payload = json!({"text": format!("Chào 👻 {mail}")}).to_string();
+            json!([[3, [{"event": {"payloadJson": payload}}]]]).to_string()
+        };
+        let units = |s: &str| s.encode_utf16().count();
+        let stream = |mail: &str| {
+            let p = piece(mail);
+            format!("14\n[[1,[\"noop\"]]]{}\n{p}{}\n{p}", units(&p), units(&p))
+        };
+        let (sent, want) = (stream(&ghost), stream("mai.tran@harborline.example"));
+        for size in [1, 7, 4096] {
+            let mut channel = ChannelRewriter::new(vault.clone(), true, true);
+            let mut out: Vec<u8> = sent.as_bytes().chunks(size).flat_map(|c| channel.push(c)).collect();
+            out.extend(channel.finish());
+            assert_eq!(String::from_utf8(out).unwrap(), want, "in chunks of {size}");
+        }
+        // The page can also ask for protobuf.
+        let binary = |mail: &str| {
+            let text = format!("Write to {mail}");
+            let message = [&[0x0a, text.len() as u8], text.as_bytes(), &[0x10, 1]].concat();
+            let p = json!([[4, [base64::engine::general_purpose::STANDARD.encode(message)]]]).to_string();
+            format!("{}\n{p}", p.len())
+        };
+        let mut channel = ChannelRewriter::new(vault.clone(), true, true);
+        let out = channel.push(binary(&ghost).as_bytes());
+        assert_eq!(String::from_utf8(out).unwrap(), binary("mai.tran@harborline.example"));
+        // The other form counts the line breaks around a piece.
+        let page = |mail: &str| {
+            let p = piece(mail);
+            format!(")]}}'\n\n{}\n{p}\n25\n[[\"e\",4,null,null,131]]\n", units(&p) + 2)
+        };
+        let mut rewriter = Rewriter::new(vault.clone(), true, true);
+        assert_eq!(rewriter.whole(&page(&ghost)), page("mai.tran@harborline.example"));
+        // Something else passes without waiting.
+        assert_eq!(ChannelRewriter::new(vault, true, true).push(b"Not found\n"), b"Not found\n");
     }
 
     #[test]

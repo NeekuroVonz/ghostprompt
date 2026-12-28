@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
 
 // These mirror the serialized structs in src-tauri/src/state.rs.
-export type Config = { domains: string[]; keywords: string[]; redactSecrets: boolean; blockInjections: boolean };
+export type Config = { domains: string[]; keywords: string[]; redactSecrets: boolean; blockInjections: boolean; hostsVersion: number };
 export type Hit = { kind: "secret" | "ip" | "email" | "phone" | "table" | "host" | "id"; original: string; ghost: string };
 export type Summary = {
   id: number;
