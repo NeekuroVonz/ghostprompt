@@ -887,13 +887,13 @@ impl Vault {
         map_strings("", json, &mut |_, s| self.unmask_text(s, redact_secrets, false));
     }
 
-    /// Restores real values in protobuf messages that stand in JSON as base64.
-    pub fn unmask_files(&self, json: &mut Value, redact_secrets: bool) {
+    /// Runs `clean` on the texts of protobuf messages that stand in JSON as base64.
+    pub fn unmask_files(&self, json: &mut Value, clean: &mut dyn FnMut(&str) -> String) {
         map_strings("", json, &mut |key, text| {
             let file = File::in_text(key, text).filter(|f| proto::is_message(&f.bytes));
             let new = file.as_ref().and_then(|file| {
                 proto::edit_all(&file.bytes, &mut |_, text| {
-                    let new = self.unmask_text(text, redact_secrets, false);
+                    let new = clean(text);
                     let changes = if new == text { vec![] } else { vec![Default::default()] };
                     (new, changes)
                 })

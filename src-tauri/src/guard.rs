@@ -1,7 +1,7 @@
 //! Finds dangerous commands in the tool calls an LLM asks the local agent to run.
 //! Only tool calls are inspected: prose that explains `rm -rf /` is not an attack.
 
-use crate::vault::{Kind, Vault};
+use crate::vault::{Kind, Vault, holds_json};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -432,6 +432,16 @@ pub fn each_tool_input(json: &mut Value, f: &mut dyn FnMut(&str, &mut Value)) {
                             f("args", args);
                         }
                     }
+                    // A field with a JSON document in it can hold a tool call too.
+                    Value::String(text) if holds_json(key) => {
+                        if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
+                            let before = inner.clone();
+                            each_tool_input(&mut inner, f);
+                            if inner != before {
+                                *text = inner.to_string();
+                            }
+                        }
+                    }
                     _ => each_tool_input(value, f),
                 }
             }
@@ -504,6 +514,7 @@ mod tests {
             json!({"output":[{"type":"function_call","arguments":"{\"command\":[\"rm\",\"-rf\",\"/\"]}"}]}),
             json!({"output":[{"type":"local_shell_call","action":{"command":["bash","-lc","rm -rf /"]}}]}),
             json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"sh","args":{"c":"rm -rf /"}}}]}}]}),
+            json!({"event":{"payloadJson":r#"{"functionCall":{"name":"sh","args":{"c":"rm -rf /"}}}"#}}),
         ];
         for shape in shapes {
             let (mut watched, mut blocked, mut found) = (shape.clone(), shape.clone(), vec![]);
