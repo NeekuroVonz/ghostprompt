@@ -46,7 +46,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-const MAX_REQUEST: usize = 64 * 1024 * 1024;
+pub const MAX_REQUEST: usize = 64 * 1024 * 1024;
 
 /// Serves until the process ends.
 /// Resolves names with IPv4 first; hyper still falls back to IPv6 after 300 ms. All requests to a

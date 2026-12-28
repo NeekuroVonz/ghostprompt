@@ -150,7 +150,9 @@ fn walk(
             continue;
         };
         path.push(field.number);
-        let nested = if path.len() < MAX_DEPTH && !known(path) {
+        // Some PDF files are all readable characters. Another length would break them too.
+        let is_file = binary && body::is_file(data);
+        let nested = if path.len() < MAX_DEPTH && !known(path) && !is_file {
             match walk(data, path, known, binary, edit) {
                 Ok(new) => Some(new),
                 Err(Unread::NotProtobuf) => None,
@@ -161,7 +163,7 @@ fn walk(
         };
         // Terminal colors and other control characters: common in a text, but also in a message.
         let text = as_text(data).or_else(|| std::str::from_utf8(data).ok().filter(|_| nested.is_none()));
-        let text = text.map(|t| edit(path, t));
+        let text = text.filter(|_| !is_file).map(|t| edit(path, t));
         let new = match (nested, text) {
             (Some(message), Some(text)) => Some(pick(data, message, text, &|t| t.into())),
             (Some(message), None) => Some(message),
@@ -604,6 +606,16 @@ mod tests {
     use crate::vault::Detector;
 
     const KEY: &str = "sk-live-fake-sample-0001";
+
+    #[test]
+    fn a_readable_pdf_in_a_message_is_not_edited_like_a_text() {
+        let file = b"%PDF-1.4\n1 0 obj <<>> stream\nBT [(mai@har) 1 (borline.example)] TJ ET\nendstream\n";
+        let mut message = vec![];
+        put_field(&mut message, 2, file);
+        let mut find = |_: &[u32], t: &str| (t.into(), found(usize::from(t.contains("mai@harborline.example"))));
+        assert!(edit_all(&message, &mut find).is_none());
+        assert_eq!(edit_all(&message, &mut |_, t| (t.into(), vec![])).unwrap(), message);
+    }
 
     fn vault() -> Arc<Vault> {
         let vault = Arc::new(Vault::default());

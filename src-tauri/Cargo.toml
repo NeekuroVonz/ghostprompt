@@ -2,6 +2,7 @@
 name = "ghostprompt"
 version = "0.1.0"
 description = "Local AI agent firewall and two-way data masking proxy"
+license = "MIT"
 edition = "2024"
 rust-version = "1.92"
 

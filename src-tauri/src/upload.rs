@@ -2,6 +2,7 @@
 //! the size differs. Ghost tokens change the size of a text, so more is announced than the file
 //! has, and empty lines at its end fill the rest.
 
+use crate::proxy::MAX_REQUEST;
 use serde_json::Value;
 
 pub const ANNOUNCED_AT: &str = "/backend-api/files";
@@ -20,7 +21,8 @@ pub fn announce(body: &str) -> Option<(String, usize)> {
     if binary && !kind.contains("svg") {
         return None;
     }
-    let room = size.checked_add(size / 2 + 256)?;
+    // The proxy refuses larger requests, so there is nothing to fill.
+    let room = size.checked_add(size / 2 + 256).filter(|room| *room <= MAX_REQUEST)?;
     json["file_size"] = room.into();
     // In blocks, a value could be cut in two, and nobody would know the size of all of them.
     if let Some(blocks) = json.get_mut("supports_direct_azure_multipart") {
@@ -67,9 +69,16 @@ mod tests {
         for kind in ["image/png", "application/pdf", "application/zip"] {
             assert!(announce(&body(kind)).is_none(), "{kind}");
         }
-        for bad in
-            ["", "[]", "{}", r#"{"file_size":"9"}"#, r#"{"file_size":0}"#, r#"{"file_size":18446744073709551615}"#]
-        {
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            r#"{"file_size":"9"}"#,
+            r#"{"file_size":0}"#,
+            r#"{"file_size":18446744073709551615}"#,
+            r#"{"file_size":9000000000000000000}"#,
+            r#"{"file_size":60000000}"#,
+        ] {
             assert!(announce(bad).is_none(), "{bad}");
         }
         let reply = r#"{"upload_url":"https://A.oaiusercontent.com:443/files/1/raw?sig=x"}"#;

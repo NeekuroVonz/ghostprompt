@@ -4,7 +4,7 @@ use crate::{
     pdf,
     proto::{self, Edit, is_changed},
 };
-use std::io::Read;
+use std::{collections::HashSet, io::Read};
 
 const ZIP: &[u8] = b"PK\x03\x04";
 /// Texts inside binary data count from this length. Shorter ones appear by chance in pictures.
@@ -13,7 +13,8 @@ const READABLE: usize = 16;
 const GLUED: usize = 4;
 /// How deep archives inside archives are looked into.
 const MAX_PACKED: usize = 4;
-const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
+/// For everything in one body together, because an archive can hold many archives.
+const MAX_UNPACKED: u64 = 128 * 1024 * 1024;
 
 enum Kind {
     /// Text, perhaps with a few bytes of an old encoding.
@@ -34,29 +35,31 @@ pub fn is_file(bytes: &[u8]) -> bool {
     pdf::is_pdf(bytes) || bytes.starts_with(ZIP)
 }
 
-fn kind(bytes: &[u8]) -> Kind {
+/// `room` is how much may still be unpacked.
+fn kind(bytes: &[u8], room: &mut u64) -> Kind {
     if pdf::is_pdf(bytes) {
-        return pdf::parts(bytes).map_or(Kind::Sealed, Kind::Files);
+        return pdf::parts(bytes, room).map_or(Kind::Sealed, Kind::Files);
     }
     if proto::is_text(bytes) && !is_file(bytes) {
         return Kind::Text;
     }
-    if proto::is_message(bytes) { Kind::Message } else { other_kind(bytes) }
+    if proto::is_message(bytes) { Kind::Message } else { other_kind(bytes, room) }
 }
 
 /// What the bytes are if they are neither plain text nor a message.
-fn other_kind(bytes: &[u8]) -> Kind {
+fn other_kind(bytes: &[u8], room: &mut u64) -> Kind {
     const GZIP: &[u8] = &[0x1f, 0x8b, 8];
     if bytes.starts_with(GZIP) {
         let mut plain = vec![];
-        let read = flate2::read::MultiGzDecoder::new(bytes).take(MAX_UNPACKED + 1).read_to_end(&mut plain);
-        if read.is_ok_and(|n| n as u64 <= MAX_UNPACKED) && !plain.starts_with(GZIP) {
-            return Kind::Gzip(plain);
-        }
-        return Kind::Sealed;
+        let read = flate2::read::MultiGzDecoder::new(bytes).take(*room + 1).read_to_end(&mut plain);
+        let left = room.checked_sub(plain.len() as u64).filter(|_| read.is_ok() && !plain.starts_with(GZIP));
+        return left.map_or(Kind::Sealed, |left| {
+            *room = left;
+            Kind::Gzip(plain)
+        });
     }
     if bytes.starts_with(ZIP) {
-        return unzip(bytes).map_or(Kind::Sealed, Kind::Files);
+        return unzip(bytes, room).map_or(Kind::Sealed, Kind::Files);
     }
     let unit = match bytes {
         [0xff, 0xfe, ..] => Some(u16::from_le_bytes as fn([u8; 2]) -> u16),
@@ -73,13 +76,13 @@ fn other_kind(bytes: &[u8]) -> Kind {
     if std::str::from_utf8(bytes).is_err() && bytes.iter().any(binary) { Kind::Binary } else { Kind::Text }
 }
 
-/// None if the archive is damaged, encrypted, too large or packed in a rare way.
-fn unzip(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The files, their names and the notes. None if the archive is damaged, encrypted, too large or packed in a rare way.
+fn unzip(bytes: &[u8], room: &mut u64) -> Option<Vec<Vec<u8>>> {
     let u16 = |at: usize| Some(usize::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
     let u32 = |at: usize| usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok();
     let end = bytes.windows(4).rposition(|w| w == b"PK\x05\x06")?;
     let (count, mut at) = (u16(end + 10)?, u32(end + 16)?);
-    let (mut files, mut room) = (vec![], MAX_UNPACKED);
+    let (mut files, mut notes) = (vec![], bytes.get(end + 22..)?.to_vec());
     for _ in 0..count {
         let encrypted = u16(at + 8)? & 1 == 1;
         if bytes.get(at..at + 4)? != b"PK\x01\x02" || encrypted {
@@ -92,14 +95,21 @@ fn unzip(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
         match u16(at + 10)? {
             0 => file.extend_from_slice(packed),
             8 => {
-                flate2::read::DeflateDecoder::new(packed).take(room + 1).read_to_end(&mut file).ok()?;
+                flate2::read::DeflateDecoder::new(packed).take(*room + 1).read_to_end(&mut file).ok()?;
             }
             _ => return None,
         }
-        room = room.checked_sub(file.len() as u64)?;
+        *room = room.checked_sub(file.len() as u64)?;
         files.push(file);
-        at += 46 + u16(at + 28)? + u16(at + 30)? + u16(at + 32)?;
+        let name = at + 46..at + 46 + u16(at + 28)?;
+        let note = name.end + u16(at + 30)?;
+        at = note + u16(at + 32)?;
+        for text in [name, note..at] {
+            notes.push(b'\n');
+            notes.extend_from_slice(bytes.get(text)?);
+        }
     }
+    files.push(notes);
     Some(files)
 }
 
@@ -149,14 +159,22 @@ fn to_bytes(text: &str) -> Vec<u8> {
     out
 }
 
+/// Whether each value is close to the last one, as in the colors `!"#$%&'()*+,-./0123456789:;`.
+/// A number such as 4111 1111 1111 1111 has fewer different characters.
+pub fn is_curve(bytes: &[u8]) -> bool {
+    let near = bytes.windows(2).filter(|w| w[0].abs_diff(w[1]) <= 3).count();
+    near * 5 > bytes.len() * 4 && bytes.iter().collect::<HashSet<_>>().len() >= 14
+}
+
 /// The texts in binary data, one per line. `##)*+578467578245:<=9;;` is a table of numbers, no text.
-fn visible(bytes: &[u8]) -> String {
+pub fn visible(bytes: &[u8]) -> String {
     let is_word = |c: &char| c.is_alphanumeric() || " \t".contains(*c);
     let mostly_words = |t: &str| t.chars().filter(is_word).count() * 3 >= t.chars().count() * 2;
     // One readable line or cell makes everything around it a text.
     let is_text = |run: &&str| {
         let parts = run.split(['\t', '\r', '\n']).chain([*run]);
-        run.len() >= READABLE && parts.into_iter().any(|t| t.len() >= READABLE && mostly_words(t))
+        run.len() >= READABLE
+            && parts.into_iter().any(|t| t.len() >= READABLE && mostly_words(t) && !is_curve(t.as_bytes()))
     };
     let runs = bytes.utf8_chunks().flat_map(|c| c.valid().split(|c: char| c.is_control() && !"\t\r\n".contains(c)));
     let mut out = vec![];
@@ -200,16 +218,16 @@ fn pieces<'a>(bytes: &'a [u8], boundary: Option<&str>) -> Vec<&'a [u8]> {
 /// Rewrites every text of a body. None if it cannot: packed data is damaged, or `f` changes a text
 /// in binary data, where another length would break the file.
 pub fn edit(bytes: &[u8], boundary: Option<&str>, f: &mut Edit) -> Option<Vec<u8>> {
-    edit_at(bytes, boundary, 0, f)
+    edit_at(bytes, boundary, 0, &mut { MAX_UNPACKED }, f)
 }
 
-fn edit_at(bytes: &[u8], boundary: Option<&str>, depth: usize, f: &mut Edit) -> Option<Vec<u8>> {
+fn edit_at(bytes: &[u8], boundary: Option<&str>, depth: usize, room: &mut u64, f: &mut Edit) -> Option<Vec<u8>> {
     if depth > MAX_PACKED {
         return None; // an archive can hold itself
     }
     let mut out = Vec::with_capacity(bytes.len());
     for piece in pieces(bytes, boundary) {
-        let new = match kind(piece) {
+        let new = match kind(piece, room) {
             Kind::Message => {
                 let mut changes = vec![];
                 let new = proto::edit_all(piece, &mut |path, text| {
@@ -218,13 +236,13 @@ fn edit_at(bytes: &[u8], boundary: Option<&str>, depth: usize, f: &mut Edit) -> 
                     (new, found)
                 })?;
                 // A text in an old encoding can read as a message by chance.
-                Some(match other_kind(piece) {
+                Some(match other_kind(piece, room) {
                     Kind::Text => proto::pick(piece, (new, changes), f(&[], &to_text(piece)), &to_bytes).0,
                     _ => new,
                 })
             }
             Kind::Gzip(plain) => {
-                let new = edit_at(&plain, None, depth + 1, f)?;
+                let new = edit_at(&plain, None, depth + 1, room, f)?;
                 (new != plain).then(|| {
                     let mut gzip = vec![];
                     let mut pack = flate2::read::GzEncoder::new(&new[..], flate2::Compression::fast());
@@ -253,7 +271,7 @@ fn edit_at(bytes: &[u8], boundary: Option<&str>, depth: usize, f: &mut Edit) -> 
                     if let Some(xml) = str::from_utf8(&file).ok().filter(|t| t.starts_with(['<', '\u{feff}'])) {
                         look(&[], &xml_text(xml));
                     }
-                    edit_at(&file, None, depth + 1, &mut look)?;
+                    edit_at(&file, None, depth + 1, room, &mut look)?;
                 }
                 if private {
                     return None;
@@ -278,7 +296,7 @@ fn edit_at(bytes: &[u8], boundary: Option<&str>, depth: usize, f: &mut Edit) -> 
 pub fn readable(bytes: &[u8], boundary: Option<&str>) -> String {
     let pieces = pieces(bytes, boundary);
     let alone = pieces.len() == 1;
-    let show = |piece: &[u8]| match kind(piece) {
+    let show = |piece: &[u8]| match kind(piece, &mut { MAX_UNPACKED }) {
         Kind::Message => proto::readable(piece),
         Kind::Gzip(plain) => readable(&plain, None),
         Kind::Utf16(text) => text,
@@ -291,7 +309,7 @@ pub fn readable(bytes: &[u8], boundary: Option<&str>) -> String {
 
 /// How many bytes only had their visible texts checked.
 pub fn binary(bytes: &[u8], boundary: Option<&str>) -> usize {
-    let size = |piece: &[u8]| match kind(piece) {
+    let size = |piece: &[u8]| match kind(piece, &mut { MAX_UNPACKED }) {
         Kind::Binary | Kind::Files(_) | Kind::Sealed => piece.len(),
         Kind::Gzip(plain) => binary(&plain, None),
         _ => 0,
@@ -326,13 +344,17 @@ mod tests {
         let bytes = b"\x00\xffshort\x00\x01a text that is long enough\x00\xff";
         assert!(edit(bytes, None, &mut |_, t| (std::mem::replace(&mut saw, t.into()), found(1))).is_none());
         assert_eq!(saw.lines().next(), Some("a text that is long enough"));
-        for noise in [&b"\x00\xffshort\x00"[..], b"\x00\xff###)*+578467578245:<=9;;345 \x00"] {
+        let curve = [b"\x00\xff", &b"\t!\"#$%$%&()*)+,-.0/012334567789:\n"[..], b"ABCDDEFGHIJKLMMNOPQ\x00"].concat();
+        for noise in [&b"\x00\xffshort\x00"[..], b"\x00\xff###)*+578467578245:<=9;;345 \x00", &curve] {
             assert!(edit(noise, None, &mut |_, t| (t.into(), found(1))).is_some());
         }
     }
 
     #[test]
     fn a_table_with_noise_beside_the_text_is_checked() {
+        for number in ["4111 1111 1111 1111", "4111111111111111", "card 5555555555554444"] {
+            assert!(visible(&[b"\0\xff", number.as_bytes(), b"\0"].concat()).contains(number));
+        }
         let table = b"\x00\xffmai.tran@harborline.example\t##)*+:<=9;;##)*+:<=9;;##)*+:<=\x00";
         assert!(edit(table, None, &mut |_, t| (t.into(), found(usize::from(t.contains("mai.tran"))))).is_none());
     }
@@ -415,6 +437,12 @@ mod tests {
                 assert!(edit(&zip("in.zip", &one, method), None, &mut find).is_none(), "{file}");
             }
         }
+        // The names in an archive, and the notes to them.
+        let one = zip("mai.tran@harborline.example.txt", b"x", 0);
+        assert!(edit(&one, None, &mut find).is_none());
+        let mut noted = zip("a", b"x", 0);
+        noted.extend(b"from mai.tran@harborline.example");
+        assert!(edit(&noted, None, &mut find).is_none());
         let mut deep = b"x".to_vec();
         for _ in 0..9 {
             deep = zip("in.zip", &deep, 0);
